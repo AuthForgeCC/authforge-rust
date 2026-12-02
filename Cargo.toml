@@ -1,6 +1,6 @@
 [package]
 name = "authforge"
-version = "2.0.0"
+version = "2.0.1"
 edition = "2021"
 description = "AuthForge SDK: license validation with signed sessions, HWID binding, a grace period by default, and optional online check-ins"
 license = "MIT"
@@ -18,5 +18,6 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 ureq = { version = "2", features = ["json"] }
 base64 = "0.22"
+getrandom = "0.2"
 mac_address = "1"
 hostname = "0.4"

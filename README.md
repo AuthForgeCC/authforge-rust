@@ -15,7 +15,8 @@ Everything in this list ships in `src/lib.rs` today:
 - **Online activation** via `POST /auth/validate`, returning a signed `LoginResult`.
 - **Ed25519 signature verification** on every `/auth/validate` and `/auth/heartbeat` response; tampered or unsigned responses are rejected. `verify_payload_signature_ed25519[_any]` is exported for standalone use.
 - **Key rotation**: configure `public_key` (single key or comma-separated string) and/or `public_keys` (rotation set). The SDK trusts a signature that matches **any** configured key, so you can roll the server-side signing key without breaking deployed clients.
-- **Nonce anti-replay**: a fresh nonce is sent on every request and the echoed nonce in the signed payload is checked; a mismatch returns `ReplayDetected`.
+- **Nonce anti-replay**: every request carries a fresh nonce, 16 bytes from the operating system's random source as 32 hex characters, and the echoed nonce in the signed payload is checked; a mismatch returns `ReplayDetected`.
+- **Response binding**: a signed `/auth/validate` response must also be for the HWID and license key this client sent (the server echoes both inside the signed payload). A response issued for another device or license is rejected with `SignatureMismatch`, so one valid license cannot be relayed to other machines through a proxy. Each field is checked only when the payload carries it.
 - **HWID**: derived from the OS machine id (macOS `IOPlatformUUID`, Linux `/etc/machine-id`, Windows `MachineGuid`), identical across all AuthForge SDKs for the same app and machine. See [Hardware ID](#hardware-id).
 - **`hwid_override`**: bind to any identity instead of the machine (for example `tg:<id>`, `discord:<id>`).
 - **Seat enforcement**: the server binds each HWID into a license's free slots up to `max_hwid_slots`; `hwid_count` / `max_hwid_slots` are surfaced on `LoginResult`. A shared (unlimited-seat) key skips per-device binding.
@@ -25,6 +26,7 @@ Everything in this list ships in `src/lib.rs` today:
 - **Grace period duration control** (`session_ttl_seconds`) with server-side clamping to `[3600, 604800]` (1h to 7d).
 - **App variables / license variables** for feature flags and tiered licensing.
 - **Automatic retries** for rate-limited and transient network failures, with a fresh nonce per retry.
+- **SDK identification**: every request to the AuthForge API carries the header `X-AuthForge-SDK: authforge-rust/<crate version>`.
 - **Returns `Result` instead of exiting**: unlike the Python/Node/C#/C++ SDKs, the Rust SDK never exits the process; `login`/`validate_license` return `Result` and background failures are reported through `on_heartbeat_failure` (typed) or `on_failure` (see [Background check failures](#background-check-failures)).
 
 ## Installation
@@ -37,11 +39,11 @@ From your project root:
 cargo add authforge
 ```
 
-Or declare a semver range in `Cargo.toml` (for example `2.0` picks up `2.0.x` patches):
+Or declare a semver range in `Cargo.toml` (for example `2.0.1` accepts 2.0.1 and later compatible releases, never 2.0.0):
 
 ```toml
 [dependencies]
-authforge = "2.0"
+authforge = "2.0.1"
 ```
 
 ### Git dependency (unreleased changes)
@@ -409,9 +411,9 @@ Errors are returned as `AuthForgeError`, including:
 - `BadRequest` (`bad_request`)
 - `MalformedRequest` (`malformed_request`)
 - `SystemError`
-- `SignatureMismatch`
+- `SignatureMismatch` (the response was not signed by a configured public key, or it is a signed `/auth/validate` response for a different HWID or license key than the request)
 - `NetworkError(String)` (`code()` is `network_error`, `timeout` or `invalid_json_response`)
-- `Other(String)` (the `offline_activation_*` codes, unknown server codes, and SDK codes such as `http_error_502`, `unexpected_response`, `offline_file_rejected` or `file_write_failed`)
+- `Other(String)` (the `offline_activation_*` codes, unknown server codes, and SDK codes such as `http_error_502`, `unexpected_response`, `offline_file_rejected`, `file_write_failed` or `nonce_generation_failed`)
 
 `err.code()` returns the machine-readable code for any variant, `err.to_string()` its `Display` form, and `err.is_transient()` / `err.is_fatal()` its classification (see [Background check failures](#background-check-failures)). `AuthForgeError` implements `std::error::Error`. It is `#[non_exhaustive]`, so a `match` on it needs a `_ =>` arm; later minor releases may add variants for new server codes.
 

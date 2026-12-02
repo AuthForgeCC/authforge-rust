@@ -7,6 +7,7 @@ use super::*;
 use std::fs;
 use std::net::TcpListener;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicU64;
 
 const NONCE: &str = "nonce-offline-activate-001";
 const STALE: &str = "stale contents, not a license\n";

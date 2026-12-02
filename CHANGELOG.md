@@ -1,5 +1,23 @@
 # Changelog
 
+## 2.0.1
+
+### Fixes
+
+- **Request nonces are random.** The nonce that protects each request against a replayed response was a hash of the clock (in seconds), a counter, the process id and the thread name, so it could be predicted. It is now 16 bytes from the operating system's random source, still sent as 32 lowercase hex characters. Affects every app on 2.0.0 or earlier; no code change is needed. If the OS random source fails, the call returns the transient `Other("nonce_generation_failed: ...")` without sending a request.
+- **A signed login response must be for this device and this license.** `login` and `validate_license` checked the signature and the nonce of a `/auth/validate` response but not who it was issued to, so a proxy between the app and AuthForge could answer many machines with the genuine signed response to one purchased license. The SDK now also compares the `hwid` and `licenseKey` inside the signed payload with the values it sent (including an `hwid_override`), exactly, and fails with `AuthForgeError::SignatureMismatch` (`code()` is `"signature_mismatch"`, definitive) when either differs. Each field is checked only when the payload carries it as a string, so check-in responses and responses without the fields are accepted as before. Affects every app that uses `login` or `validate_license`; no code change is needed.
+- **Offline helpers no longer panic on non-ASCII text.** `create_activation_request` and `format_activation_request` cut over-long fields (HWID at 256 bytes, machine name at 128, OS, SDK tag and license key at 64) at a fixed byte index and panicked when that index fell inside a multi-byte character; `parse_iso8601_ms` did the same on a malformed UTC offset such as `+1é2`. Fields are now cut at the last whole character that fits, and the date parser returns `None`. Affects apps that put a long non-ASCII `hwid_override`, machine name or license key into an activation request, or pass untrusted text to `parse_iso8601_ms`. Output for ASCII input is unchanged.
+
+### Changes
+
+- **SDK identification header.** Every request to the AuthForge API (`/auth/validate`, `/auth/heartbeat`, `/auth/selfban`, `/auth/offline/activate`) now carries `X-AuthForge-SDK: authforge-rust/<crate version>`.
+- New direct dependency: `getrandom` 0.2, for the nonce. It was already in the dependency tree through `ureq`'s TLS stack, so nothing new is downloaded or compiled.
+
+### Tests
+
+- App and license variables across an online check-in: the check-in response carries none, and `get_app_variables()` / `get_license_variables()` keep the values from `login`. The Rust SDK already behaved this way; the test pins it.
+- Nonce format and uniqueness, the response binding (other device, other license, fields absent), the `X-AuthForge-SDK` header on every endpoint and on retries, and the offline helpers with multi-byte text at each length limit.
+
 ## 2.0.0
 
 ### Breaking

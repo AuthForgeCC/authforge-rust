@@ -442,17 +442,17 @@ pub fn parse_iso8601_ms(value: &str) -> Option<i64> {
         return None;
     }
 
-    let mut rest = &s[19..];
+    let mut rest = s.get(19..)?;
     let mut millis: i64 = 0;
     if let Some(after_dot) = rest.strip_prefix('.') {
         let digits_len = after_dot.bytes().take_while(|b| b.is_ascii_digit()).count();
         if digits_len == 0 {
             return None;
         }
-        let digits = &after_dot[..digits_len];
+        let digits = after_dot.get(..digits_len)?;
         let scaled: String = digits.chars().chain(std::iter::repeat('0')).take(3).collect();
         millis = scaled.parse::<i64>().ok()?;
-        rest = &after_dot[digits_len..];
+        rest = after_dot.get(digits_len..)?;
     }
 
     let offset_seconds: i64 = if rest.is_empty() || rest == "Z" || rest == "z" {
@@ -463,11 +463,13 @@ pub fn parse_iso8601_ms(value: &str) -> Option<i64> {
             b'-' => -1,
             _ => return None
         };
-        let body = &rest[1..];
+        // `get` instead of indexing: the offset text is caller input, and a
+        // byte index inside a multi-byte character would panic.
+        let body = rest.get(1..)?;
         let (oh, om) = if body.len() == 5 && body.as_bytes()[2] == b':' {
-            (body[..2].parse::<i64>().ok()?, body[3..].parse::<i64>().ok()?)
+            (body.get(..2)?.parse::<i64>().ok()?, body.get(3..)?.parse::<i64>().ok()?)
         } else if body.len() == 4 {
-            (body[..2].parse::<i64>().ok()?, body[2..].parse::<i64>().ok()?)
+            (body.get(..2)?.parse::<i64>().ok()?, body.get(2..)?.parse::<i64>().ok()?)
         } else if body.len() == 2 {
             (body.parse::<i64>().ok()?, 0)
         } else {
@@ -524,12 +526,17 @@ pub struct ActivationRequestOptions {
     pub created_at: Option<String>
 }
 
+/// The longest prefix of `value` that fits in `max` bytes without splitting
+/// a character.
 fn clip_request_field(value: &str, max: usize) -> &str {
     if value.len() <= max {
-        value
-    } else {
-        &value[..max]
+        return value;
     }
+    let mut end = max;
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    &value[..end]
 }
 
 fn json_escape_request(value: &str) -> String {
@@ -697,6 +704,82 @@ mod tests {
         assert_eq!(parse_iso8601_ms("2026-09-11T12:00:00.000Z"), Some(1_789_128_000_000));
         assert_eq!(parse_iso8601_ms("not a date"), None);
         assert_eq!(parse_iso8601_ms("2026-13-01T00:00:00Z"), None);
+    }
+
+    #[test]
+    fn iso8601_with_non_ascii_text_is_rejected_without_panicking() {
+        for value in [
+            "2026-01-01T00:00:00+1é2",
+            "2026-01-01T00:00:00+é12",
+            "2026-01-01T00:00:00+12é",
+            "2026-01-01T00:00:00+é:é",
+            "2026-01-01T00:00:00-日本",
+            "2026-01-01T00:00:00é",
+            "2026-01-01T00:00:0é",
+            "2026-01-01T00:00:00.é",
+            "2026-01-01T00:00:00.1é",
+            "é026-01-01T00:00:00Z",
+            "2026-01-01T00:00:00Zé"
+        ] {
+            assert_eq!(parse_iso8601_ms(value), None, "{value}");
+        }
+    }
+
+    #[test]
+    fn clip_never_splits_a_character() {
+        assert_eq!(clip_request_field("abc", 3), "abc");
+        assert_eq!(clip_request_field("abcd", 3), "abc");
+        // "é" is two bytes, "日" three and "😀" four.
+        assert_eq!(clip_request_field("aé", 2), "a");
+        assert_eq!(clip_request_field("aé", 3), "aé");
+        assert_eq!(clip_request_field("日本", 2), "");
+        assert_eq!(clip_request_field("日本", 5), "日");
+        assert_eq!(clip_request_field("a😀b", 4), "a");
+        assert_eq!(clip_request_field("a😀b", 5), "a😀");
+    }
+
+    fn activation_request_payload(text: &str) -> Value {
+        let body: String = text
+            .lines()
+            .skip_while(|line| !line.is_empty())
+            .take_while(|line| *line != END_ACTIVATION_REQUEST)
+            .collect();
+        let json = STANDARD.decode(body).expect("base64 payload");
+        serde_json::from_slice(&json).expect("payload json")
+    }
+
+    #[test]
+    fn activation_request_clips_long_non_ascii_fields_without_panicking() {
+        // 401 bytes; the leading ASCII byte puts every limit inside a
+        // two-byte character.
+        let long = format!("x{}", "é".repeat(200));
+        let text = format_activation_request(
+            "app",
+            &long,
+            "2026-01-01T00:00:00.000Z",
+            Some(&long),
+            Some(&long),
+            Some(&long),
+            Some(&long)
+        );
+        let payload = activation_request_payload(&text);
+        for (field, max) in [
+            ("hwid", MAX_REQUEST_HWID),
+            ("machineName", MAX_REQUEST_MACHINE_NAME),
+            ("os", MAX_REQUEST_OS),
+            ("sdk", MAX_REQUEST_SDK),
+            ("licenseKey", MAX_REQUEST_LICENSE_KEY)
+        ] {
+            let value = payload[field].as_str().unwrap_or_else(|| panic!("{field} missing"));
+            assert_eq!(value.len(), max - 1, "{field}");
+            assert!(long.starts_with(value), "{field}");
+        }
+
+        // ASCII input is still cut at exactly the limit.
+        let ascii = "k".repeat(MAX_REQUEST_LICENSE_KEY + 17);
+        let text = format_activation_request("app", "hwid", "2026-01-01T00:00:00.000Z", None, None, None, Some(&ascii));
+        let payload = activation_request_payload(&text);
+        assert_eq!(payload["licenseKey"].as_str().map(str::len), Some(MAX_REQUEST_LICENSE_KEY));
     }
 
     #[test]

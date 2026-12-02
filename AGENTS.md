@@ -146,6 +146,7 @@ Full set: invalid_app, invalid_key, expired, revoked, hwid_mismatch, no_credits,
 Notes:
 - `replay_detected` is validate-only. `rate_limited` can be returned by `/auth/validate` and `/auth/heartbeat` (heartbeat is license-limited at 6/min and has no app-layer IP limit).
 - On check-ins, `hwid_mismatch` means this HWID is no longer bound to the license (for example after an HWID reset), and `blocked` means the HWID or IP is blacklisted or not on the app's whitelist.
+- `signature_mismatch` (`AuthForgeError::SignatureMismatch`, SDK code, fatal) means the response was not signed by a configured public key, or it is a signed `/auth/validate` response for a different HWID or license key than this client sent.
 
 ## Background check failures
 

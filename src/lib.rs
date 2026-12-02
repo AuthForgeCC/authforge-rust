@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::io::{self, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -24,7 +24,11 @@ pub use offline::{
 };
 
 const DEFAULT_API_BASE_URL: &str = "https://auth.authforge.cc";
-static NONCE_COUNTER: AtomicU64 = AtomicU64::new(0);
+/// Sent on every API request so the server can tell SDK builds apart.
+const SDK_HEADER_NAME: &str = "X-AuthForge-SDK";
+// Derived from Cargo.toml so a version bump cannot leave this behind.
+const SDK_HEADER_VALUE: &str = concat!("authforge-rust/", env!("CARGO_PKG_VERSION"));
+const NONCE_BYTES: usize = 16;
 
 /// Thread-safe hook for logging or metrics when the SDK surfaces a failure string.
 pub type FailureCallback = dyn Fn(&str) + Send + Sync;
@@ -151,6 +155,8 @@ pub enum AuthForgeError {
     BadRequest,
     MalformedRequest,
     SystemError,
+    /// The response was not signed by a trusted key, or it was signed for a
+    /// different HWID or license key than this client sent.
     SignatureMismatch,
     NetworkError(String),
     Other(String)
@@ -314,8 +320,11 @@ impl SessionState {
 }
 
 #[derive(Clone, Copy)]
-enum SigningContext {
-    Validate,
+enum SigningContext<'a> {
+    /// `/auth/validate`: the signed payload echoes the HWID and license key
+    /// of the request it answers.
+    Validate { license_key: &'a str },
+    /// `/auth/heartbeat`: the signed payload carries neither.
     Heartbeat
 }
 
@@ -642,7 +651,7 @@ impl AuthForgeClient {
         if self.inner.cfg.app_secret.trim().is_empty() {
             return Err(AuthForgeError::InvalidApp);
         }
-        let nonce = generate_nonce();
+        let nonce = generate_nonce()?;
         let request = SelfBanPreSessionRequest {
             app_id: &self.inner.cfg.app_id,
             app_secret: &self.inner.cfg.app_secret,
@@ -875,7 +884,7 @@ impl AuthForgeClient {
             return Err(AuthForgeError::InvalidApp);
         }
 
-        let nonce = generate_nonce();
+        let nonce = generate_nonce()?;
         let request = OfflineActivateRequest {
             app_id: &self.inner.cfg.app_id,
             app_secret: &self.inner.cfg.app_secret,
@@ -969,7 +978,7 @@ impl AuthForgeClient {
         license_key: &str,
         invoke_on_network_failure: bool
     ) -> Result<(LoginResult, SignedPayload), AuthForgeError> {
-        let nonce = generate_nonce();
+        let nonce = generate_nonce()?;
         let request = ValidateRequest {
             app_id: &self.inner.cfg.app_id,
             app_secret: &self.inner.cfg.app_secret,
@@ -988,7 +997,7 @@ impl AuthForgeClient {
         let payload = self.verify_signed_response(
             response,
             used_nonce.as_deref().unwrap_or(&nonce),
-            SigningContext::Validate
+            SigningContext::Validate { license_key }
         )?;
         let request_id = payload.request_id.clone().unwrap_or_default();
 
@@ -1046,7 +1055,7 @@ impl AuthForgeClient {
                 .ok_or_else(|| AuthForgeError::Other("missing_session_token".to_string()))?
         };
 
-        let nonce = generate_nonce();
+        let nonce = generate_nonce()?;
         let request = HeartbeatRequest {
             app_id: &self.inner.cfg.app_id,
             session_token: &session_token,
@@ -1133,12 +1142,15 @@ impl AuthForgeClient {
         loop {
             let mut request_value = base_value.clone();
             let used_nonce = if rate_attempt > 0 {
-                refresh_nonce(&mut request_value)
+                refresh_nonce(&mut request_value)?
             } else {
                 extract_nonce(&request_value)
             };
 
-            let response = agent.post(&url).send_json(request_value);
+            let response = agent
+                .post(&url)
+                .set(SDK_HEADER_NAME, SDK_HEADER_VALUE)
+                .send_json(request_value);
             let (status_code, parsed) = match response {
                 Ok(resp) => {
                     let status_code = resp.status();
@@ -1185,11 +1197,15 @@ impl AuthForgeClient {
         }
     }
 
+    /// Checks the signature, then the nonce echo, then (for `/auth/validate`)
+    /// that the payload was issued for this client's HWID and license key.
+    /// A payload issued for another device or license fails with
+    /// `SignatureMismatch`, like a payload the server never signed.
     fn verify_signed_response(
         &self,
         response: SignedResponse,
         expected_nonce: &str,
-        context: SigningContext
+        context: SigningContext<'_>
     ) -> Result<SignedPayload, AuthForgeError> {
         if !is_success_status(&response.status) {
             return Err(server_verdict_error(response.error));
@@ -1202,7 +1218,6 @@ impl AuthForgeClient {
             .signature
             .ok_or_else(|| AuthForgeError::Other("missing_signature".to_string()))?;
 
-        _ = context;
         if !verify_payload_signature_ed25519_any(
             &payload_b64,
             &signature,
@@ -1217,6 +1232,17 @@ impl AuthForgeClient {
 
         if payload.nonce != expected_nonce {
             return Err(AuthForgeError::ReplayDetected);
+        }
+
+        if let SigningContext::Validate { license_key } = context {
+            // A valid signature only proves the server issued this response to
+            // someone. Without this check a proxy could answer every machine
+            // with the response to one purchased license.
+            if !payload_echoes(&payload, "hwid", &self.inner.hwid)
+                || !payload_echoes(&payload, "licenseKey", license_key)
+            {
+                return Err(AuthForgeError::SignatureMismatch);
+            }
         }
 
         Ok(payload)
@@ -1468,6 +1494,9 @@ mod mock_http {
 
 #[cfg(test)]
 mod self_serve_activation_tests;
+
+#[cfg(test)]
+mod wire_tests;
 
 #[cfg(test)]
 mod validate_license_tests {
@@ -2422,6 +2451,16 @@ fn map_server_error(error: &str) -> AuthForgeError {
     }
 }
 
+/// `false` only when the signed payload carries `field` as a string that
+/// differs from the value this client sent. The server echoes request values
+/// byte for byte; payloads without the field (older servers) pass.
+fn payload_echoes(payload: &SignedPayload, field: &str, sent: &str) -> bool {
+    match payload.other.get(field).and_then(Value::as_str) {
+        Some(echoed) => echoed == sent,
+        None => true
+    }
+}
+
 fn is_success_status(status: &Value) -> bool {
     match status {
         Value::Bool(value) => *value,
@@ -2768,31 +2807,30 @@ thread_local! {
     static TEST_NONCE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
 
-fn generate_nonce() -> String {
+fn generate_nonce() -> Result<String, AuthForgeError> {
     #[cfg(test)]
     if let Some(v) = TEST_NONCE.with(|nonce| nonce.borrow().clone()) {
-        return v;
+        return Ok(v);
     }
     #[cfg(test)]
     if let Ok(v) = std::env::var("AUTHFORGE_SDK_TEST_NONCE") {
         let trimmed = v.trim();
         if !trimmed.is_empty() {
-            return trimmed.to_string();
+            return Ok(trimmed.to_string());
         }
     }
 
-    let counter = NONCE_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let now = epoch_now();
-    let seed = format!(
-        "{}:{}:{}:{}",
-        now,
-        counter,
-        std::process::id(),
-        std::thread::current().name().unwrap_or("unnamed")
-    );
-    let mut hasher = Sha256::new();
-    hasher.update(seed.as_bytes());
-    hex_lower(&hasher.finalize())[..32].to_string()
+    random_nonce()
+}
+
+/// 16 bytes from the operating system's random source as 32 lowercase hex
+/// characters. The nonce is what stops a recorded response from being
+/// replayed, so it must not be guessable from the clock or the process.
+fn random_nonce() -> Result<String, AuthForgeError> {
+    let mut bytes = [0u8; NONCE_BYTES];
+    getrandom::getrandom(&mut bytes)
+        .map_err(|err| AuthForgeError::Other(format!("nonce_generation_failed: {err}")))?;
+    Ok(hex_lower(&bytes))
 }
 
 fn epoch_now() -> u64 {
@@ -2817,13 +2855,13 @@ fn extract_nonce(value: &Value) -> Option<String> {
         .map(|nonce| nonce.to_string())
 }
 
-fn refresh_nonce(value: &mut Value) -> Option<String> {
-    let next_nonce = generate_nonce();
+fn refresh_nonce(value: &mut Value) -> Result<Option<String>, AuthForgeError> {
+    let next_nonce = generate_nonce()?;
     if let Some(obj) = value.as_object_mut() {
         obj.insert("nonce".to_string(), Value::String(next_nonce.clone()));
-        return Some(next_nonce);
+        return Ok(Some(next_nonce));
     }
-    None
+    Ok(None)
 }
 
 fn response_error_code(response: &SignedResponse) -> Option<String> {
