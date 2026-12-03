@@ -1,0 +1,254 @@
+//! The cross-SDK session scenarios of `session_scenario_vectors.json`
+//! (shared, unmodified, by all six SDKs), run as its `conventions` say: a
+//! new client and a new scripted server per scenario, the SDK's clocks moved
+//! through the test seam, `tick` running one background check
+//! synchronously, and every step's requests, login result,
+//! `is_authenticated`, variables and reported failures checked.
+
+use super::session_test_server::{test_client, FakeClocks, Issuer, Reply, ScriptedServer};
+use super::*;
+use ed25519_dalek::SigningKey;
+use std::collections::HashSet;
+
+fn no_warning(_: &str) {}
+
+fn text(value: &Value) -> &str {
+    value.as_str().expect("a string")
+}
+
+fn reply(entry: &Value) -> Reply {
+    match text(&entry["kind"]) {
+        "success" => Reply::Success {
+            lifetime: entry["lifetimeSeconds"].as_i64().expect("lifetimeSeconds"),
+            app_variables: entry.get("appVariables").cloned(),
+            license_variables: entry.get("licenseVariables").cloned(),
+        },
+        "error" => Reply::error(
+            u16::try_from(entry["status"].as_u64().expect("status")).expect("an HTTP status"),
+            text(&entry["error"]),
+        ),
+        "drop" => Reply::Drop,
+        kind => panic!("unknown response kind {kind}"),
+    }
+}
+
+/// The SDK's variables as the scenarios write them: `null` for none.
+fn variables_value(variables: Option<HashMap<String, Value>>) -> Value {
+    match variables.filter(|map| !map.is_empty()) {
+        None => Value::Null,
+        Some(map) => Value::Object(map.into_iter().collect()),
+    }
+}
+
+#[test]
+fn session_scenarios() {
+    let vectors: Value =
+        serde_json::from_str(include_str!("../session_scenario_vectors.json")).expect("vectors");
+    assert_eq!(vectors["version"], 1);
+    assert_eq!(vectors["algorithm"], "ed25519");
+    let seed: [u8; 32] = STANDARD
+        .decode(text(&vectors["signingSeed"]))
+        .expect("signingSeed")
+        .try_into()
+        .expect("a 32-byte seed");
+    assert_eq!(
+        STANDARD.encode(SigningKey::from_bytes(&seed).verifying_key().to_bytes()),
+        text(&vectors["publicKey"])
+    );
+    let scenarios = vectors["scenarios"].as_array().expect("scenarios");
+    assert_eq!(scenarios.len(), 4);
+    for scenario in scenarios {
+        run_scenario(&vectors, &seed, scenario);
+    }
+}
+
+fn run_scenario(vectors: &Value, seed: &[u8; 32], scenario: &Value) {
+    let name = text(&scenario["name"]);
+    let app = &vectors["app"];
+    let (app_id, app_secret, license_key) = (
+        text(&app["appId"]),
+        text(&app["appSecret"]),
+        text(&app["licenseKey"]),
+    );
+    let clock_start = &vectors["clockStart"];
+    let wall = clock_start["wall"].as_i64().expect("clockStart.wall");
+    let monotonic = clock_start["monotonic"]
+        .as_f64()
+        .expect("clockStart.monotonic");
+
+    let server = ScriptedServer::start(
+        Issuer {
+            signing_key: SigningKey::from_bytes(seed),
+            key_id: text(&vectors["keyId"]).to_string(),
+            app_id: app_id.to_string(),
+            license_key: license_key.to_string(),
+        },
+        wall,
+    );
+    let clocks = FakeClocks::new(wall as f64, monotonic);
+    let failures = Arc::new(Mutex::new(Vec::<String>::new()));
+    let recorded = Arc::clone(&failures);
+    let config = &scenario["config"];
+    let client = test_client(
+        AuthForgeConfig {
+            app_id: app_id.into(),
+            app_secret: app_secret.into(),
+            public_key: text(&vectors["publicKey"]).into(),
+            api_base_url: server.url.clone(),
+            online_heartbeat: config["onlineHeartbeat"]
+                .as_bool()
+                .expect("onlineHeartbeat"),
+            heartbeat_interval: config["heartbeatInterval"]
+                .as_u64()
+                .expect("heartbeatInterval"),
+            auto_renew: config["autoRenew"].as_bool().expect("autoRenew"),
+            on_heartbeat_failure: Some(Box::new(move |err: &AuthForgeError| {
+                recorded
+                    .lock()
+                    .expect("failures")
+                    .push(err.code().to_string());
+            })),
+            ..Default::default()
+        },
+        &clocks,
+        no_warning,
+    );
+
+    let mut first_hwid: Option<String> = None;
+    let mut nonces: HashSet<String> = HashSet::new();
+    for (index, step) in scenario["steps"]
+        .as_array()
+        .expect("steps")
+        .iter()
+        .enumerate()
+    {
+        let label = format!("{name}, step {} ({})", index + 1, text(&step["name"]));
+        let advance = &step["advance"];
+        clocks.advance(
+            advance["wall"].as_f64().expect("advance.wall"),
+            advance["monotonic"].as_f64().expect("advance.monotonic"),
+        );
+        server.advance(advance["server"].as_i64().expect("advance.server"));
+        server.script(
+            step["responses"]
+                .as_array()
+                .expect("responses")
+                .iter()
+                .map(reply)
+                .collect(),
+        );
+        failures.lock().expect("failures").clear();
+
+        let login = match text(&step["action"]) {
+            "login" => Some(client.login(license_key)),
+            "tick" => {
+                client.heartbeat_tick();
+                None
+            }
+            "none" => None,
+            action => panic!("{label}: unknown action {action}"),
+        };
+
+        let expect = &step["expect"];
+        let requests = server.take_requests();
+        assert_eq!(server.unused_replies(), 0, "{label}: responses left over");
+        let expected = expect["requests"].as_array().expect("expect.requests");
+        let paths: Vec<&str> = requests.iter().map(|r| r.path.as_str()).collect();
+        let expected_paths: Vec<&str> = expected.iter().map(|r| text(&r["path"])).collect();
+        assert_eq!(paths, expected_paths, "{label}: requests");
+        for (request, wanted) in requests.iter().zip(expected) {
+            assert!(
+                request.scripted,
+                "{label}: no response was left for a request"
+            );
+            let body = request.body.as_object().expect("a JSON object body");
+            let request_hwid = body.get("hwid").and_then(Value::as_str).unwrap_or_default();
+            let first_hwid = first_hwid.get_or_insert_with(|| request_hwid.to_string());
+            for (key, value) in wanted["fields"].as_object().expect("fields") {
+                let got = body
+                    .get(key)
+                    .unwrap_or_else(|| panic!("{label}: {} has no {key}", request.path));
+                match value.as_str() {
+                    Some("$appId") => assert_eq!(got, app_id, "{label}: {key}"),
+                    Some("$appSecret") => assert_eq!(got, app_secret, "{label}: {key}"),
+                    Some("$licenseKey") => assert_eq!(got, license_key, "{label}: {key}"),
+                    Some("$hwid") => assert_eq!(got, first_hwid.as_str(), "{label}: {key}"),
+                    Some("$token") => assert_eq!(
+                        got.as_str(),
+                        request.last_token.as_deref(),
+                        "{label}: {key}"
+                    ),
+                    Some("$nonce") => {
+                        let nonce = got.as_str().expect("a string nonce");
+                        assert!(
+                            (8..=128).contains(&nonce.chars().count()),
+                            "{label}: nonce {nonce}"
+                        );
+                        assert!(
+                            !nonces.contains(nonce),
+                            "{label}: nonce {nonce} was sent before"
+                        );
+                    }
+                    _ => assert_eq!(got, value, "{label}: {key}"),
+                }
+            }
+            if let Some(nonce) = body.get("nonce").and_then(Value::as_str) {
+                nonces.insert(nonce.to_string());
+            }
+            for key in wanted["absent"].as_array().expect("absent") {
+                let key = text(key);
+                assert!(
+                    !body.contains_key(key),
+                    "{label}: {} must not carry {key}",
+                    request.path
+                );
+            }
+        }
+
+        if let Some(wanted) = expect.get("login") {
+            let result = login.as_ref().expect("a login step");
+            match wanted {
+                Value::Bool(true) => assert!(result.is_ok(), "{label}: {result:?}"),
+                _ => assert_eq!(
+                    result.as_ref().map_err(AuthForgeError::code).err(),
+                    Some(text(&wanted["error"])),
+                    "{label}: login"
+                ),
+            }
+        }
+        if let Some(wanted) = expect.get("authenticated") {
+            assert_eq!(
+                Some(client.is_authenticated()),
+                wanted.as_bool(),
+                "{label}: authenticated"
+            );
+        }
+        if let Some(wanted) = expect.get("appVariables") {
+            assert_eq!(
+                &variables_value(client.get_app_variables()),
+                wanted,
+                "{label}: appVariables"
+            );
+        }
+        if let Some(wanted) = expect.get("licenseVariables") {
+            assert_eq!(
+                &variables_value(client.get_license_variables()),
+                wanted,
+                "{label}: licenseVariables"
+            );
+        }
+        if let Some(wanted) = expect.get("failures") {
+            let wanted: Vec<&str> = wanted
+                .as_array()
+                .expect("failures")
+                .iter()
+                .map(text)
+                .collect();
+            assert_eq!(
+                *failures.lock().expect("failures"),
+                wanted,
+                "{label}: failures"
+            );
+        }
+    }
+}

@@ -1908,6 +1908,9 @@ mod session_test_server;
 mod renewal_tests;
 
 #[cfg(test)]
+mod session_scenario_tests;
+
+#[cfg(test)]
 mod validate_license_tests {
     use super::mock_http::{read_request, write_response};
     use super::*;
