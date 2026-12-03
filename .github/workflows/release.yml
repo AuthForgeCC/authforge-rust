@@ -4,12 +4,20 @@ on:
   push:
     tags: ["v*"]
 
+permissions:
+  contents: read
+
 jobs:
   publish:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      # Actions are pinned to a commit; the comment names the release (or the
+      # branch, for rust-toolchain, which has no releases). This job holds the
+      # crates.io token, so nothing in it may change under a moved tag.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
       - name: Verify tag matches Cargo.toml version
         run: |
           set -euo pipefail

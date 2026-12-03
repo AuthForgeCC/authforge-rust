@@ -1,0 +1,11 @@
+version: 2
+updates:
+  # The workflows pin each action to a commit with the release in a comment.
+  # Dependabot raises both together when the action publishes a new release.
+  # dtolnay/rust-toolchain has no releases (it is pinned to its stable
+  # branch); refresh that commit by hand now and then.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
