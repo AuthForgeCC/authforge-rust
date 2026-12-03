@@ -91,6 +91,12 @@ pub struct AuthForgeConfig {
     /// At half the session TTL or more, sessions may lapse between checks
     /// and the SDK warns once on stderr.
     pub heartbeat_interval: u64,
+    /// `https://auth.authforge.cc` by default. A plain `http://` URL is
+    /// accepted only for this machine (`localhost`, `127.0.0.1`, `[::1]`),
+    /// for tests against a local server; for any other host every request
+    /// fails with the code `insecure_api_base_url` (definitive) without
+    /// being sent, since the app secret and session tokens would cross the
+    /// network in clear text.
     pub api_base_url: String,
     pub on_failure: Option<Box<FailureCallback>>,
     /// When set, receives background check failures instead of `on_failure`,
@@ -268,6 +274,8 @@ pub const DEFINITIVE_ERROR_CODES: &[&str] = &[
     "offline_activation_requires_seats",
     "offline_activation_limit_reached",
     "offline_file_rejected",
+    // A plain-http `api_base_url` to another machine (see `AuthForgeConfig`).
+    "insecure_api_base_url",
 ];
 
 /// Classifies an [`AuthForgeError::code`] value: `false` for the codes in
@@ -294,6 +302,9 @@ struct RuntimeConfig {
     auto_renew: bool,
     heartbeat_interval: u64,
     api_base_url: String,
+    /// `api_base_url` is plain http to another machine: every request is
+    /// refused with `insecure_api_base_url`.
+    refused_api_base_url: bool,
     request_timeout: u64,
     heartbeat_request_timeout: u64,
     on_failure: Option<Arc<FailureCallback>>,
@@ -424,15 +435,6 @@ fn interval_warning(heartbeat_interval: u64, session_ttl_seconds: Option<u64>) -
             "AuthForge: heartbeatInterval {heartbeat_interval}s is at least half the session TTL {ttl}s; sessions may lapse between background checks"
         )
     })
-}
-
-#[derive(Clone, Copy)]
-enum SigningContext<'a> {
-    /// `/auth/validate` and `/auth/renew`: the signed payload echoes the HWID
-    /// and license key of the request it answers.
-    Validate { license_key: &'a str },
-    /// `/auth/heartbeat`: the signed payload carries neither.
-    Heartbeat,
 }
 
 struct ClientInner {
@@ -674,6 +676,11 @@ impl AuthForgeClient {
         if let Some(message) = interval_warning(heartbeat_interval, config.session_ttl_seconds) {
             warn(&message);
         }
+        let api_base_url = if config.api_base_url.trim().is_empty() {
+            DEFAULT_API_BASE_URL.to_string()
+        } else {
+            config.api_base_url.trim_end_matches('/').to_string()
+        };
         let runtime_cfg = RuntimeConfig {
             app_id: config.app_id,
             app_secret: config.app_secret,
@@ -681,11 +688,8 @@ impl AuthForgeClient {
             online_heartbeat,
             auto_renew: config.auto_renew,
             heartbeat_interval,
-            api_base_url: if config.api_base_url.trim().is_empty() {
-                DEFAULT_API_BASE_URL.to_string()
-            } else {
-                config.api_base_url.trim_end_matches('/').to_string()
-            },
+            refused_api_base_url: is_refused_base_url(&api_base_url),
+            api_base_url,
             request_timeout: if config.request_timeout == 0 {
                 15
             } else {
@@ -770,6 +774,14 @@ impl AuthForgeClient {
         Ok(result)
     }
 
+    /// Tamper response: reports this device to AuthForge, which can revoke
+    /// the license (`revoke_license`, only with a session), blacklist this
+    /// HWID (`blacklist_hwid`) and blacklist the public IP address the
+    /// request comes from (`blacklist_ip`). Pass `false` for `blacklist_ip`
+    /// unless you mean it: an IP blacklist blocks every user behind that
+    /// address (an office, a school, a mobile carrier or a VPN), for every
+    /// license of the app. Uses the session when there is one, otherwise a
+    /// pre-session request with `license_key` (which can never revoke).
     pub fn self_ban(
         &self,
         license_key: Option<&str>,
@@ -1235,7 +1247,7 @@ impl AuthForgeClient {
         let payload = self.verify_signed_response(
             response,
             used_nonce.as_deref().unwrap_or(&nonce),
-            SigningContext::Validate { license_key },
+            license_key,
         )?;
         let clocks = self.inner.receive_session(&payload)?;
         let request_id = payload.request_id.clone().unwrap_or_default();
@@ -1275,15 +1287,16 @@ impl AuthForgeClient {
     /// are kept). Returns `Ok(())` without touching state once that session
     /// was replaced.
     fn server_heartbeat_with_retry(&self, generation: u64) -> Result<(), AuthForgeError> {
-        let session_token = {
+        let (session_token, license_key) = {
             let state = self.lock_state()?;
             if state.generation != generation {
                 return Ok(());
             }
-            state
+            let token = state
                 .session_token
                 .clone()
-                .ok_or_else(|| AuthForgeError::Other("missing_session_token".to_string()))?
+                .ok_or_else(|| AuthForgeError::Other("missing_session_token".to_string()))?;
+            (token, state.license_key.clone().unwrap_or_default())
         };
 
         let nonce = generate_nonce()?;
@@ -1310,7 +1323,7 @@ impl AuthForgeClient {
         let payload = self.verify_signed_response(
             response,
             used_nonce.as_deref().unwrap_or(&nonce),
-            SigningContext::Heartbeat,
+            &license_key,
         )?;
         let clocks = self.inner.receive_session(&payload)?;
         let mut state = self.lock_state()?;
@@ -1366,9 +1379,7 @@ impl AuthForgeClient {
         let payload = self.verify_signed_response(
             response,
             used_nonce.as_deref().unwrap_or(&nonce),
-            SigningContext::Validate {
-                license_key: &license_key,
-            },
+            &license_key,
         )?;
         let clocks = self.inner.receive_session(&payload)?;
         let mut state = self.lock_state()?;
@@ -1471,6 +1482,12 @@ impl AuthForgeClient {
         invoke_on_network_failure: bool,
         timeout_secs: u64,
     ) -> Result<(SignedResponse, Option<String>), AuthForgeError> {
+        if self.inner.cfg.refused_api_base_url {
+            return Err(AuthForgeError::Other(format!(
+                "insecure_api_base_url: {} is plain http to another machine; use https (plain http is accepted only for localhost, 127.0.0.1 and ::1)",
+                self.inner.cfg.api_base_url
+            )));
+        }
         let agent = build_agent(timeout_secs);
         let url = format!("{}{}", self.inner.cfg.api_base_url, path);
         let base_value = serde_json::to_value(body)
@@ -1553,15 +1570,17 @@ impl AuthForgeClient {
         }
     }
 
-    /// Checks the signature, then the nonce echo, then (for `/auth/validate`)
-    /// that the payload was issued for this client's HWID and license key.
-    /// A payload issued for another device or license fails with
-    /// `SignatureMismatch`, like a payload the server never signed.
+    /// Checks the signature, then the nonce echo, then that the payload was
+    /// issued for this client's HWID and `license_key` (the one sent, or the
+    /// session's for a check-in): `/auth/validate`, `/auth/renew` and
+    /// `/auth/heartbeat` sign both. A payload issued for another device or
+    /// license fails with `SignatureMismatch`, like a payload the server
+    /// never signed.
     fn verify_signed_response(
         &self,
         response: SignedResponse,
         expected_nonce: &str,
-        context: SigningContext<'_>,
+        license_key: &str,
     ) -> Result<SignedPayload, AuthForgeError> {
         if !is_success_status(&response.status) {
             return Err(server_verdict_error(response.error));
@@ -1590,15 +1609,13 @@ impl AuthForgeClient {
             return Err(AuthForgeError::ReplayDetected);
         }
 
-        if let SigningContext::Validate { license_key } = context {
-            // A valid signature only proves the server issued this response to
-            // someone. Without this check a proxy could answer every machine
-            // with the response to one purchased license.
-            if !payload_echoes(&payload, "hwid", &self.inner.hwid)
-                || !payload_echoes(&payload, "licenseKey", license_key)
-            {
-                return Err(AuthForgeError::SignatureMismatch);
-            }
+        // A valid signature only proves the server issued this response to
+        // someone. Without this check a proxy could answer every machine
+        // with the response to one purchased license.
+        if !payload_echoes(&payload, "hwid", &self.inner.hwid)
+            || !payload_echoes(&payload, "licenseKey", license_key)
+        {
+            return Err(AuthForgeError::SignatureMismatch);
         }
 
         Ok(payload)
@@ -1939,6 +1956,52 @@ mod validate_license_tests {
         let err = client_err.validate_license("bad").unwrap_err();
         assert!(matches!(err, AuthForgeError::InvalidKey), "{err:?}");
         assert!(!client_err.is_authenticated());
+    }
+
+    #[test]
+    fn plain_http_is_refused_except_for_this_machine() {
+        for url in [
+            "https://auth.authforge.cc",
+            "HTTPS://example.com/api",
+            "http://127.0.0.1:8080",
+            "http://localhost",
+            "http://LOCALHOST:3000/base",
+            "http://[::1]:9000",
+            "http://user:pass@localhost:1/",
+        ] {
+            assert!(!is_refused_base_url(url), "{url}");
+        }
+        for url in [
+            "http://auth.authforge.cc",
+            "HTTP://example.com",
+            "http://127.0.0.2",
+            "http://10.0.0.1:80",
+            "http://localhost.example.com",
+            "http://[::2]:9000",
+            "http://localhost@example.com",
+            "http://",
+        ] {
+            assert!(is_refused_base_url(url), "{url}");
+        }
+
+        let client = AuthForgeClient::new(AuthForgeConfig {
+            app_id: "app".into(),
+            app_secret: "secret".into(),
+            public_key: "0wRcYWn44wk9tHOisXgso1wbtUqpFdy0IeMk4HXDiNc=".into(),
+            api_base_url: "http://auth.example.invalid/".into(),
+            ..Default::default()
+        });
+        for err in [
+            client.login("key").expect_err("login"),
+            client.validate_license("key").expect_err("validate"),
+            client
+                .self_ban(Some("key"), None, false, true, false)
+                .expect_err("self-ban"),
+        ] {
+            assert_eq!(err.code(), "insecure_api_base_url", "{err}");
+            assert!(err.is_fatal());
+        }
+        assert!(!client.is_authenticated());
     }
 
     #[test]
@@ -2904,6 +2967,26 @@ fn decode_base64_any(value: &str) -> Result<Vec<u8>, AuthForgeError> {
         .decode(value)
         .or_else(|_| URL_SAFE.decode(value))
         .map_err(|err| AuthForgeError::Other(format!("payload_base64_decode_failed: {err}")))
+}
+
+/// `true` for a plain `http://` base URL whose host is not this machine
+/// (`localhost`, `127.0.0.1` or `::1`). Other schemes are left to the HTTP
+/// client.
+fn is_refused_base_url(url: &str) -> bool {
+    let Some(rest) = url
+        .get(..7)
+        .filter(|scheme| scheme.eq_ignore_ascii_case("http://"))
+        .and_then(|_| url.get(7..))
+    else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host_and_port = authority.rsplit('@').next().unwrap_or_default();
+    let host = match host_and_port.strip_prefix('[') {
+        Some(bracketed) => bracketed.split(']').next().unwrap_or_default(),
+        None => host_and_port.split(':').next().unwrap_or_default(),
+    };
+    !(host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1")
 }
 
 fn read_license_file_input(path_or_text: &str) -> Result<String, OfflineLicenseError> {

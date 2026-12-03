@@ -451,3 +451,73 @@ fn retried_requests_identify_the_sdk_too() {
         assert_eq!(request.header_values("x-authforge-sdk").len(), 1);
     }
 }
+
+#[test]
+fn a_check_in_for_another_device_or_license_ends_the_session() {
+    type Tamper = fn(&mut Value);
+    let cases: [(&str, Tamper, bool); 5] = [
+        (
+            "same device and license",
+            |payload| {
+                payload["hwid"] = HWID.into();
+                payload["licenseKey"] = LICENSE_KEY.into();
+            },
+            true,
+        ),
+        ("neither field", |_| {}, true),
+        (
+            "another device",
+            |payload| payload["hwid"] = "another-device".into(),
+            false,
+        ),
+        (
+            "another license",
+            |payload| {
+                payload["licenseKey"] = "AF-ANOTHER-KEY".into();
+            },
+            false,
+        ),
+        (
+            "license key in another case",
+            |payload| {
+                payload["licenseKey"] = LICENSE_KEY.to_ascii_lowercase().into();
+            },
+            false,
+        ),
+    ];
+    for (name, tamper, accepted) in cases {
+        let server = SigningServer::start(move |request| match request.path.as_str() {
+            "/auth/validate" => Reply::Signed(validate_payload(request)),
+            _ => {
+                let mut payload = heartbeat_payload();
+                tamper(&mut payload);
+                Reply::Signed(payload)
+            }
+        });
+        let failures = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&failures);
+        let client = client_for(&server.url, |config| {
+            config.online_heartbeat = true;
+            config.on_heartbeat_failure = Some(Box::new(move |err: &AuthForgeError| {
+                recorded
+                    .lock()
+                    .expect("failures")
+                    .push(err.code().to_string());
+            }));
+        });
+        client.login(LICENSE_KEY).expect("login");
+        assert_eq!(client.heartbeat_tick(), accepted, "{name}");
+        assert_eq!(client.is_authenticated(), accepted, "{name}");
+        let failures = failures.lock().expect("failures").clone();
+        if accepted {
+            assert!(failures.is_empty(), "{name}: {failures:?}");
+            assert_eq!(
+                session_token(&client).as_deref(),
+                Some("session.heartbeat.token")
+            );
+        } else {
+            assert_eq!(failures, ["signature_mismatch"], "{name}");
+            assert_eq!(session_token(&client), None, "{name}");
+        }
+    }
+}
