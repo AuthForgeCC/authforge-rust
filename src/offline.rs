@@ -679,7 +679,7 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (y, m as u32, d)
 }
 
-fn civil_iso(secs: u64, millis: u32) -> String {
+pub(crate) fn civil_iso(secs: u64, millis: u32) -> String {
     let days = (secs / 86_400) as i64;
     let rem = secs % 86_400;
     let (year, month, day) = civil_from_days(days);

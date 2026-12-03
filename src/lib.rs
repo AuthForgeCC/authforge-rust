@@ -3,7 +3,7 @@ use std::fmt;
 use std::io::{self, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -70,12 +70,26 @@ pub struct AuthForgeConfig {
     )]
     #[allow(deprecated)]
     pub heartbeat_mode: HeartbeatMode,
-    /// Opt into online check-ins: periodic `POST /auth/heartbeat` calls for
-    /// fast revocation and concurrent-use detection. When `false` (the
-    /// default), the client runs through the grace period instead: it keeps
-    /// running on the signed session without contacting AuthForge and fails
-    /// once the session TTL expires.
+    /// Opt into online check-ins: periodic `POST /auth/heartbeat` calls, so a
+    /// revocation, an expiry or a device reset takes effect at the next
+    /// check-in. When `false` (the default), the client runs through the
+    /// grace period instead: it keeps running on the signed session without
+    /// contacting AuthForge until the session nears its end (see
+    /// [`Self::auto_renew`]).
     pub online_heartbeat: bool,
+    /// Keep the session going past its lifetime (on by default). In the
+    /// default mode the SDK checks in once (`POST /auth/heartbeat`, priced as
+    /// a check-in) when a fifth of the session, or two `heartbeat_interval`s,
+    /// is left, and asks for a new session (`POST /auth/renew`, 1 credit, as
+    /// a login) when the session has run out (a long sleep, offline near the
+    /// end) or a check-in is answered `session_expired`. With online
+    /// check-ins a check-in answered `session_expired` renews the same way.
+    /// A renewal never takes a new seat. `false` keeps the 2.0.1 behaviour:
+    /// the session ends with `SessionExpired` at the end of its lifetime.
+    pub auto_renew: bool,
+    /// Seconds between background checks (minimum `10`, `0` means `900`).
+    /// At half the session TTL or more, sessions may lapse between checks
+    /// and the SDK warns once on stderr.
     pub heartbeat_interval: u64,
     pub api_base_url: String,
     pub on_failure: Option<Box<FailureCallback>>,
@@ -90,9 +104,9 @@ pub struct AuthForgeConfig {
     /// silently.
     pub on_heartbeat_failure: Option<Box<HeartbeatFailureCallback>>,
     pub request_timeout: u64,
-    /// HTTP timeout in seconds for `/auth/heartbeat` only. Use a value smaller
-    /// than [`Self::request_timeout`] so a stuck heartbeat does not block
-    /// [`AuthForgeClient::logout`] for as long as activation/validate. `None`
+    /// HTTP timeout in seconds for the background requests (`/auth/heartbeat`
+    /// and `/auth/renew`). Use a value smaller than [`Self::request_timeout`]
+    /// so a stuck background request is given up sooner than a login. `None`
     /// or `0` resolves to **8** seconds at runtime.
     pub heartbeat_request_timeout: Option<u64>,
     /// Requested grace period duration (seconds), forwarded to `/auth/validate`
@@ -114,6 +128,7 @@ impl Default for AuthForgeConfig {
             public_keys: Vec::new(),
             heartbeat_mode: HeartbeatMode::Local,
             online_heartbeat: false,
+            auto_renew: true,
             heartbeat_interval: 900,
             api_base_url: DEFAULT_API_BASE_URL.to_string(),
             on_failure: None,
@@ -273,8 +288,10 @@ struct RuntimeConfig {
     /// Canonical trust list — never empty after construction.
     public_keys: Vec<String>,
     /// Effective policy: `true` runs online check-ins (`/auth/heartbeat`),
-    /// `false` runs the grace period check (no network).
+    /// `false` runs the grace period check (no network until the session
+    /// nears its end).
     online_heartbeat: bool,
+    auto_renew: bool,
     heartbeat_interval: u64,
     api_base_url: String,
     request_timeout: u64,
@@ -306,9 +323,22 @@ struct SessionState {
     license_variables: Option<HashMap<String, Value>>,
     /// Set when the client authenticated via `login_from_file`.
     offline_license: Option<OfflineLicense>,
+    /// How long the online session lasts and when it was received; `None`
+    /// without an online session.
+    clocks: Option<SessionClocks>,
     /// Bumped by `logout` and `login` (and kept by `clear`) so a heartbeat
     /// still in flight for an earlier session never writes to the current one.
     generation: u64,
+}
+
+/// A signed session's lifetime (see [`session_lifetime`]) and the readings
+/// of the wall clock (Unix seconds) and the monotonic clock (seconds) when
+/// it was received.
+#[derive(Debug, Clone, Copy)]
+struct SessionClocks {
+    lifetime: f64,
+    wall: f64,
+    monotonic: f64,
 }
 
 impl SessionState {
@@ -322,13 +352,84 @@ impl SessionState {
         self.app_variables = None;
         self.license_variables = None;
         self.offline_license = None;
+        self.clocks = None;
     }
+
+    /// Logged in online, and not ended since.
+    fn has_online_session(&self) -> bool {
+        self.authenticated
+            && self.session_kind == Some(SessionKind::Online)
+            && self.session_token.is_some()
+    }
+
+    /// Takes a verified signed session: its token, expiry, payload (as the
+    /// session data) and clocks. The variable maps are the caller's.
+    fn take_session(&mut self, payload: &SignedPayload, clocks: SessionClocks) {
+        self.authenticated = true;
+        self.session_token = Some(payload.session_token.clone());
+        self.expires_in = Some(payload.expires_in);
+        self.session_data = Some(serde_json::to_value(payload).unwrap_or(Value::Null));
+        self.clocks = Some(clocks);
+    }
+}
+
+/// Seconds a signed session lasts: from the payload's `timestamp` (an ISO
+/// 8601 time or Unix seconds; the local wall clock `wall_now` when it has
+/// neither) to its `expiresIn`, or to the license's `licenseExpiresAt` when
+/// that comes first. Measured from the server's own clock, so a local clock
+/// that is off by a constant amount does not change it.
+fn session_lifetime(payload: &SignedPayload, wall_now: f64) -> f64 {
+    let mut end = payload.expires_in as f64;
+    if let Some(Value::String(text)) = &payload.license_expires_at {
+        if let Some(ms) = parse_iso8601_ms(text) {
+            end = end.min(ms as f64 / 1000.0);
+        }
+    }
+    let issued = match payload.other.get("timestamp") {
+        Some(Value::String(text)) => parse_iso8601_ms(text).map(|ms| ms as f64 / 1000.0),
+        Some(Value::Number(seconds)) => seconds.as_f64(),
+        _ => None,
+    };
+    end - issued.unwrap_or(wall_now)
+}
+
+/// The wall clock as Unix seconds (negative before 1970).
+fn wall_clock_now() -> f64 {
+    match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(since) => since.as_secs_f64(),
+        Err(err) => -err.duration().as_secs_f64(),
+    }
+}
+
+/// Seconds on a clock that never goes back, from the first call in the
+/// process. It may stop while the machine sleeps; the wall clock covers that.
+fn monotonic_clock_now() -> f64 {
+    static ORIGIN: OnceLock<Instant> = OnceLock::new();
+    ORIGIN.get_or_init(Instant::now).elapsed().as_secs_f64()
+}
+
+/// The server's default session TTL, and the range it clamps requests to.
+const DEFAULT_SESSION_TTL_SECONDS: u64 = 86_400;
+const MIN_SESSION_TTL_SECONDS: u64 = 3_600;
+const MAX_SESSION_TTL_SECONDS: u64 = 604_800;
+
+/// The stderr warning for a check interval of half the session TTL or more,
+/// or `None` when the interval fits.
+fn interval_warning(heartbeat_interval: u64, session_ttl_seconds: Option<u64>) -> Option<String> {
+    let ttl = session_ttl_seconds
+        .map(|ttl| ttl.clamp(MIN_SESSION_TTL_SECONDS, MAX_SESSION_TTL_SECONDS))
+        .unwrap_or(DEFAULT_SESSION_TTL_SECONDS);
+    (heartbeat_interval.saturating_mul(2) >= ttl).then(|| {
+        format!(
+            "AuthForge: heartbeatInterval {heartbeat_interval}s is at least half the session TTL {ttl}s; sessions may lapse between background checks"
+        )
+    })
 }
 
 #[derive(Clone, Copy)]
 enum SigningContext<'a> {
-    /// `/auth/validate`: the signed payload echoes the HWID and license key
-    /// of the request it answers.
+    /// `/auth/validate` and `/auth/renew`: the signed payload echoes the HWID
+    /// and license key of the request it answers.
     Validate { license_key: &'a str },
     /// `/auth/heartbeat`: the signed payload carries neither.
     Heartbeat,
@@ -345,9 +446,70 @@ struct ClientInner {
     heartbeat_handle: Mutex<Option<JoinHandle<()>>>,
     sleep: fn(Duration),
     warn: fn(&str),
+    /// The two clocks the session's lifetime is measured with (test seams,
+    /// like `sleep` and `warn`): Unix seconds, and seconds that never go back.
+    wall_clock: Box<dyn Fn() -> f64 + Send + Sync>,
+    monotonic_clock: Box<dyn Fn() -> f64 + Send + Sync>,
+    /// `false` keeps `login` from starting the background thread, for tests
+    /// that run the checks themselves.
+    start_background_checks: bool,
 }
 
 impl ClientInner {
+    /// Seconds left in the online session. The time passed since it was
+    /// received is the larger reading of the two clocks: setting the wall
+    /// clock back does not stretch the session (the monotonic clock keeps
+    /// counting), and a sleep the monotonic clock misses still counts (the
+    /// wall clock keeps counting). Without a recorded lifetime, the stored
+    /// expiry against the wall clock.
+    fn seconds_left(&self, state: &SessionState) -> f64 {
+        match state.clocks {
+            Some(clocks) => {
+                let wall = (self.wall_clock)() - clocks.wall;
+                let monotonic = (self.monotonic_clock)() - clocks.monotonic;
+                clocks.lifetime - wall.max(monotonic)
+            }
+            None => state
+                .expires_in
+                .map_or(0.0, |expires| expires as f64 - (self.wall_clock)()),
+        }
+    }
+
+    /// `true` once the online session's lifetime has run out.
+    fn session_ran_out(&self, state: &SessionState) -> bool {
+        self.seconds_left(state) <= 0.0
+    }
+
+    /// The clocks of a signed session received now. A session whose
+    /// lifetime is not positive was over when it arrived: `SessionExpired`.
+    fn receive_session(&self, payload: &SignedPayload) -> Result<SessionClocks, AuthForgeError> {
+        let wall = (self.wall_clock)();
+        let monotonic = (self.monotonic_clock)();
+        let lifetime = session_lifetime(payload, wall);
+        if lifetime.is_nan() || lifetime <= 0.0 {
+            return Err(AuthForgeError::SessionExpired);
+        }
+        Ok(SessionClocks {
+            lifetime,
+            wall,
+            monotonic,
+        })
+    }
+
+    /// `false` once the offline file's own `expiresAt` has passed.
+    fn offline_file_in_date(&self, state: &SessionState) -> bool {
+        let expires_at = state
+            .offline_license
+            .as_ref()
+            .and_then(|license| license.expires_at.as_deref());
+        match expires_at {
+            None => true,
+            Some(text) => {
+                parse_iso8601_ms(text).is_some_and(|ms| ms as f64 > (self.wall_clock)() * 1000.0)
+            }
+        }
+    }
+
     /// Wait until `deadline`, [`Self::stop_signal`] becomes true, or [`Self::wake_heartbeat_waiters`].
     /// Returns `true` if the worker should exit (stop requested).
     fn wait_until_heartbeat_deadline(&self, deadline: Instant) -> bool {
@@ -481,6 +643,12 @@ fn license_expires_from_payload(value: &Option<Value>) -> Option<String> {
 
 impl AuthForgeClient {
     pub fn new(config: AuthForgeConfig) -> Self {
+        Self::with_warn(config, warn_to_stderr)
+    }
+
+    /// [`Self::new`] with the stderr warnings sent to `warn` instead (tests
+    /// read the construction warnings through it).
+    fn with_warn(config: AuthForgeConfig, warn: fn(&str)) -> Self {
         let on_failure = config.on_failure.map(Arc::<FailureCallback>::from);
         let on_heartbeat_failure = config
             .on_heartbeat_failure
@@ -492,18 +660,20 @@ impl AuthForgeClient {
         let online_heartbeat =
             config.online_heartbeat || matches!(config.heartbeat_mode, HeartbeatMode::Server);
         let hwid = resolve_hwid(&config.app_id, config.hwid_override);
+        let heartbeat_interval = match config.heartbeat_interval {
+            0 => 900,
+            secs => secs.max(10),
+        };
+        if let Some(message) = interval_warning(heartbeat_interval, config.session_ttl_seconds) {
+            warn(&message);
+        }
         let runtime_cfg = RuntimeConfig {
             app_id: config.app_id,
             app_secret: config.app_secret,
             public_keys,
             online_heartbeat,
-            heartbeat_interval: if config.heartbeat_interval == 0 {
-                900
-            } else if config.heartbeat_interval < 10 {
-                10
-            } else {
-                config.heartbeat_interval
-            },
+            auto_renew: config.auto_renew,
+            heartbeat_interval,
             api_base_url: if config.api_base_url.trim().is_empty() {
                 DEFAULT_API_BASE_URL.to_string()
             } else {
@@ -536,6 +706,7 @@ impl AuthForgeClient {
                 app_variables: None,
                 license_variables: None,
                 offline_license: None,
+                clocks: None,
                 generation: 0,
             })),
             stop_signal: Arc::new(AtomicBool::new(false)),
@@ -543,7 +714,10 @@ impl AuthForgeClient {
             heartbeat_wake_cvar: Condvar::new(),
             heartbeat_handle: Mutex::new(None),
             sleep: thread::sleep,
-            warn: warn_to_stderr,
+            warn,
+            wall_clock: Box::new(wall_clock_now),
+            monotonic_clock: Box::new(monotonic_clock_now),
+            start_background_checks: true,
         };
 
         Self {
@@ -584,7 +758,7 @@ impl AuthForgeClient {
             return Err(AuthForgeError::InvalidKey);
         }
 
-        let (result, _) = self.validate_payload_only(license_key, false)?;
+        let (result, _, _) = self.validate_payload_only(license_key, false)?;
         Ok(result)
     }
 
@@ -701,8 +875,11 @@ impl AuthForgeClient {
         self.detach_heartbeat_worker_if_running();
     }
 
-    /// `true` for an online session ([`Self::login`]) or an offline one
-    /// ([`Self::login_from_file`]).
+    /// `true` for an online session ([`Self::login`]) whose lifetime has not
+    /// run out, or an offline one ([`Self::login_from_file`]) whose file has
+    /// no expiry or has not reached it. A pure query: an expired session
+    /// reads `false` at once, even before the next background check ends it,
+    /// and asking never ends a session or calls a callback.
     pub fn is_authenticated(&self) -> bool {
         self.inner
             .state
@@ -710,8 +887,10 @@ impl AuthForgeClient {
             .map(|state| {
                 state.authenticated
                     && match state.session_kind {
-                        Some(SessionKind::Online) => state.session_token.is_some(),
-                        Some(SessionKind::Offline) => true,
+                        Some(SessionKind::Online) => {
+                            state.session_token.is_some() && !self.inner.session_ran_out(&state)
+                        }
+                        Some(SessionKind::Offline) => self.inner.offline_file_in_date(&state),
                         None => false,
                     }
             })
@@ -1007,11 +1186,18 @@ impl AuthForgeClient {
         }
     }
 
+    fn lock_state(&self) -> Result<MutexGuard<'_, SessionState>, AuthForgeError> {
+        self.inner
+            .state
+            .lock()
+            .map_err(|_| AuthForgeError::Other("state_lock_failed".to_string()))
+    }
+
     fn validate_payload_only(
         &self,
         license_key: &str,
         invoke_on_network_failure: bool,
-    ) -> Result<(LoginResult, SignedPayload), AuthForgeError> {
+    ) -> Result<(LoginResult, SignedPayload, SessionClocks), AuthForgeError> {
         let nonce = generate_nonce()?;
         let request = ValidateRequest {
             app_id: &self.inner.cfg.app_id,
@@ -1033,6 +1219,7 @@ impl AuthForgeClient {
             used_nonce.as_deref().unwrap_or(&nonce),
             SigningContext::Validate { license_key },
         )?;
+        let clocks = self.inner.receive_session(&payload)?;
         let request_id = payload.request_id.clone().unwrap_or_default();
 
         let result = LoginResult {
@@ -1047,39 +1234,31 @@ impl AuthForgeClient {
             license_variables: payload.license_variables.clone(),
             request_id,
         };
-        Ok((result, payload))
+        Ok((result, payload, clocks))
     }
 
     fn validate_once(&self, license_key: &str) -> Result<LoginResult, AuthForgeError> {
-        let (result, payload) = self.validate_payload_only(license_key, true)?;
+        let (result, payload, clocks) = self.validate_payload_only(license_key, true)?;
 
-        let mut state = self
-            .inner
-            .state
-            .lock()
-            .map_err(|_| AuthForgeError::Other("state_lock_failed".to_string()))?;
+        let mut state = self.lock_state()?;
         state.generation += 1;
-        state.authenticated = true;
         state.session_kind = Some(SessionKind::Online);
         state.license_key = Some(license_key.to_string());
-        state.session_token = Some(payload.session_token.clone());
-        state.expires_in = Some(payload.expires_in);
+        state.take_session(&payload, clocks);
         state.app_variables = payload.app_variables.clone();
         state.license_variables = payload.license_variables.clone();
-        state.session_data = Some(serde_json::to_value(&payload).unwrap_or(Value::Null));
 
         Ok(result)
     }
 
-    /// One online check-in for the session `generation` identifies. Returns
-    /// `Ok(())` without touching state once that session was replaced.
+    /// One online check-in (`POST /auth/heartbeat`) for the session
+    /// `generation` identifies. A success replaces the token, the expiry and
+    /// the lifetime, and the variable maps the response carries (the others
+    /// are kept). Returns `Ok(())` without touching state once that session
+    /// was replaced.
     fn server_heartbeat_with_retry(&self, generation: u64) -> Result<(), AuthForgeError> {
         let session_token = {
-            let state = self
-                .inner
-                .state
-                .lock()
-                .map_err(|_| AuthForgeError::Other("state_lock_failed".to_string()))?;
+            let state = self.lock_state()?;
             if state.generation != generation {
                 return Ok(());
             }
@@ -1115,48 +1294,156 @@ impl AuthForgeClient {
             used_nonce.as_deref().unwrap_or(&nonce),
             SigningContext::Heartbeat,
         )?;
-        let session_data = serde_json::to_value(&payload).unwrap_or(Value::Null);
-        let session_token = payload.session_token;
-        let expires_in = payload.expires_in;
-        let mut state = self
-            .inner
-            .state
-            .lock()
-            .map_err(|_| AuthForgeError::Other("state_lock_failed".to_string()))?;
+        let clocks = self.inner.receive_session(&payload)?;
+        let mut state = self.lock_state()?;
         if state.generation != generation || self.inner.stop_signal.load(Ordering::SeqCst) {
             return Ok(());
         }
-        state.authenticated = true;
-        state.session_token = Some(session_token);
-        state.expires_in = Some(expires_in);
-        state.session_data = Some(session_data);
+        state.take_session(&payload, clocks);
+        if payload.app_variables.is_some() {
+            state.app_variables = payload.app_variables;
+        }
+        if payload.license_variables.is_some() {
+            state.license_variables = payload.license_variables;
+        }
         Ok(())
     }
 
-    /// Grace period check: no network. Confirms the session is still
-    /// authenticated and the stored expiry has not passed, failing with
-    /// `SessionExpired` once the grace period (the session TTL) runs out.
-    fn grace_period_check(&self) -> Result<(), AuthForgeError> {
-        let (authenticated, expires_in) = {
-            let state = self
-                .inner
-                .state
-                .lock()
-                .map_err(|_| AuthForgeError::Other("state_lock_failed".to_string()))?;
-            (state.authenticated, state.expires_in)
+    /// One renewal (`POST /auth/renew`) for the session `generation`
+    /// identifies: a new signed session for the same license key and HWID,
+    /// checked as a login response is. A success replaces the token, the
+    /// expiry, the lifetime, the session data and both variable maps (a map
+    /// the response does not carry is gone). Returns `Ok(())` without
+    /// touching state once that session was replaced.
+    fn renew_session(&self, generation: u64) -> Result<(), AuthForgeError> {
+        let license_key = {
+            let state = self.lock_state()?;
+            if state.generation != generation {
+                return Ok(());
+            }
+            state
+                .license_key
+                .clone()
+                .ok_or_else(|| AuthForgeError::Other("missing_license_key".to_string()))?
         };
 
-        if !authenticated {
-            return Err(AuthForgeError::SessionExpired);
+        let nonce = generate_nonce()?;
+        let request = ValidateRequest {
+            app_id: &self.inner.cfg.app_id,
+            app_secret: &self.inner.cfg.app_secret,
+            license_key: &license_key,
+            hwid: &self.inner.hwid,
+            nonce: &nonce,
+            ttl_seconds: self.inner.cfg.session_ttl_seconds,
+        };
+        let (response, used_nonce) = self.post_json(
+            "/auth/renew",
+            &request,
+            false,
+            self.inner.cfg.heartbeat_request_timeout,
+        )?;
+        if self.is_stale_heartbeat(generation) {
+            return Ok(());
         }
-
-        let expires = expires_in.ok_or(AuthForgeError::SessionExpired)?;
-        let now = epoch_now();
-        if now >= expires {
-            return Err(AuthForgeError::SessionExpired);
+        let payload = self.verify_signed_response(
+            response,
+            used_nonce.as_deref().unwrap_or(&nonce),
+            SigningContext::Validate {
+                license_key: &license_key,
+            },
+        )?;
+        let clocks = self.inner.receive_session(&payload)?;
+        let mut state = self.lock_state()?;
+        if state.generation != generation || self.inner.stop_signal.load(Ordering::SeqCst) {
+            return Ok(());
         }
-
+        state.take_session(&payload, clocks);
+        state.app_variables = payload.app_variables;
+        state.license_variables = payload.license_variables;
         Ok(())
+    }
+
+    /// A renewal, and what of its failure gets reported: a definitive code
+    /// ends the session with it; a transient failure keeps the session while
+    /// its lifetime lasts (reported only when `report_transient`) and ends
+    /// it with `SessionExpired` once the lifetime has run out.
+    fn renew(&self, generation: u64, report_transient: bool) -> Result<(), AuthForgeError> {
+        match self.renew_session(generation) {
+            Ok(()) => Ok(()),
+            Err(err) if err.is_fatal() => Err(err),
+            Err(_) if self.lifetime_over() => Err(AuthForgeError::SessionExpired),
+            Err(err) if report_transient => Err(err),
+            Err(_) => Ok(()),
+        }
+    }
+
+    /// The background check with online check-ins: one `/auth/heartbeat`.
+    /// With `auto_renew`, a `session_expired` answer, or a transient failure
+    /// once the session's lifetime is over, renews the session instead of
+    /// ending it.
+    fn online_check(&self, generation: u64) -> Result<(), AuthForgeError> {
+        let err = match self.server_heartbeat_with_retry(generation) {
+            Ok(()) => return Ok(()),
+            Err(err) => err,
+        };
+        let lifetime_over = self.lifetime_over();
+        if self.inner.cfg.auto_renew
+            && (matches!(err, AuthForgeError::SessionExpired)
+                || (err.is_transient() && lifetime_over))
+        {
+            return self.renew(generation, true);
+        }
+        // A transient failure can't extend the session past its lifetime.
+        if err.is_transient() && lifetime_over {
+            return Err(AuthForgeError::SessionExpired);
+        }
+        Err(err)
+    }
+
+    /// The background check in the default mode. Without `auto_renew`, no
+    /// request: the session ends with `SessionExpired` once its lifetime has
+    /// run out. With it: nothing while the session is young; one
+    /// `/auth/heartbeat` when at most a fifth of the lifetime (or two check
+    /// intervals, if more) is left; a renewal once the lifetime has run out
+    /// or a check-in is answered `session_expired`. Only definitive failures
+    /// are reported: a failed refresh is tried again at the next check.
+    fn default_mode_check(&self, generation: u64) -> Result<(), AuthForgeError> {
+        let (left, lifetime) = {
+            let state = self.lock_state()?;
+            (
+                self.inner.seconds_left(&state),
+                state.clocks.map_or(0.0, |clocks| clocks.lifetime),
+            )
+        };
+        if !self.inner.cfg.auto_renew {
+            return if left <= 0.0 {
+                Err(AuthForgeError::SessionExpired)
+            } else {
+                Ok(())
+            };
+        }
+        if left <= 0.0 {
+            return self.renew(generation, false);
+        }
+        let refresh_window = (lifetime / 5.0).max(2.0 * self.inner.cfg.heartbeat_interval as f64);
+        if left > refresh_window {
+            return Ok(());
+        }
+        match self.server_heartbeat_with_retry(generation) {
+            Err(AuthForgeError::SessionExpired) => self.renew(generation, false),
+            Err(err) if err.is_fatal() => Err(err),
+            _ => Ok(()),
+        }
+    }
+
+    /// `true` once the online session's lifetime has run out, or there is no
+    /// online session.
+    fn lifetime_over(&self) -> bool {
+        self.inner
+            .state
+            .lock()
+            .map(|state| self.inner.session_ran_out(&state))
+            .unwrap_or(true)
     }
 
     fn post_json<T: Serialize>(
@@ -1304,6 +1591,9 @@ impl AuthForgeClient {
         }
         self.stop_heartbeat_thread();
         self.inner.stop_signal.store(false, Ordering::SeqCst);
+        if !self.inner.start_background_checks {
+            return;
+        }
 
         let client = AuthForgeClient {
             inner: Arc::clone(&self.inner),
@@ -1337,36 +1627,31 @@ impl AuthForgeClient {
         *lock = Some(handle);
     }
 
-    /// Runs one background check and reports whether checks should continue.
-    /// Transient failures keep the session and check in again next interval;
-    /// with no callback set they print a one-line warning to stderr.
-    /// Definitive failures clear the session first (as [`Self::logout`]
-    /// does), so neither the grace period nor [`Self::is_authenticated`]
-    /// keeps the app running on it.
+    /// Runs one background check ([`Self::online_check`] or
+    /// [`Self::default_mode_check`]) and reports whether checks should
+    /// continue. Without an online session (logged out, ended, or an offline
+    /// file) it does nothing. A failure the check reports is passed to the
+    /// callback once: a transient one keeps the session (with no callback
+    /// set it prints a one-line warning to stderr), a definitive one clears
+    /// the session first (as [`Self::logout`] does). A failure that arrives
+    /// after `logout` or a new `login` is dropped.
     fn heartbeat_tick(&self) -> bool {
-        let generation = self.session_generation();
-        // Online check-ins call /auth/heartbeat; otherwise run the grace
-        // period check against the stored session expiry.
-        let result = if self.inner.cfg.online_heartbeat {
-            self.server_heartbeat_with_retry(generation)
-        } else {
-            self.grace_period_check()
+        let generation = match self.inner.state.lock() {
+            Ok(state) if state.has_online_session() => state.generation,
+            _ => return false,
         };
-        let err = match result {
-            Ok(()) => return true,
+        let result = if self.inner.cfg.online_heartbeat {
+            self.online_check(generation)
+        } else {
+            self.default_mode_check(generation)
+        };
+        let failure = match result {
+            Ok(()) => return !self.is_stale_heartbeat(generation),
             Err(err) => err,
         };
         if self.is_stale_heartbeat(generation) {
             return false;
         }
-
-        // A transient failure can't extend the session past its signed TTL.
-        // Local TTL expiry reports `SessionExpired`, like the grace period check.
-        let failure = if err.is_transient() && self.local_session_expired() {
-            AuthForgeError::SessionExpired
-        } else {
-            err
-        };
         let fatal = failure.is_fatal();
         if fatal && !self.end_session(generation) {
             return false;
@@ -1415,15 +1700,6 @@ impl AuthForgeClient {
         }
         self.inner.wake_heartbeat_waiters();
         true
-    }
-
-    fn local_session_expired(&self) -> bool {
-        self.inner
-            .state
-            .lock()
-            .ok()
-            .and_then(|state| state.expires_in)
-            .is_some_and(|expires| epoch_now() >= expires)
     }
 
     /// `false` once `logout` or a new `login` replaced this worker.
@@ -1539,6 +1815,12 @@ mod self_serve_activation_tests;
 
 #[cfg(test)]
 mod wire_tests;
+
+#[cfg(test)]
+mod session_test_server;
+
+#[cfg(test)]
+mod renewal_tests;
 
 #[cfg(test)]
 mod validate_license_tests {
@@ -1822,6 +2104,8 @@ mod heartbeat_tests {
             online_heartbeat: true,
             api_base_url: url.into(),
             heartbeat_request_timeout: Some(5),
+            // These tests pin the 2.0.1 behaviour; renewal has its own below.
+            auto_renew: false,
             ..Default::default()
         };
         configure(&mut config);
@@ -2124,6 +2408,7 @@ mod heartbeat_tests {
             AuthForgeError::SessionExpired
         ));
 
+        // A session that has ended is not checked again: no request, no callback.
         let harness = Harness::with(Vec::new(), |config| config.online_heartbeat = false);
         harness
             .client
@@ -2132,8 +2417,9 @@ mod heartbeat_tests {
             .lock()
             .expect("state")
             .authenticated = false;
-        let keep_checking = harness.tick();
-        harness.assert_fatal(keep_checking, "session_expired", 0);
+        assert!(!harness.tick());
+        assert!(harness.failures.lock().expect("failures").is_empty());
+        assert_eq!(harness.server.requests(), 0);
     }
 
     #[test]
@@ -2976,6 +3262,7 @@ fn random_nonce() -> Result<String, AuthForgeError> {
     Ok(hex_lower(&bytes))
 }
 
+#[cfg(test)]
 fn epoch_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
