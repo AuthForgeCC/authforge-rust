@@ -40,11 +40,11 @@ From your project root:
 cargo add authforge
 ```
 
-Or declare a semver range in `Cargo.toml` (for example `2.0.1` accepts 2.0.1 and later compatible releases, never 2.0.0):
+Or declare a semver range in `Cargo.toml` (for example `3.0.0` accepts 3.0.0 and later compatible releases, never a 4.x):
 
 ```toml
 [dependencies]
-authforge = "2.0.1"
+authforge = "3.0.0"
 ```
 
 ### Git dependency (unreleased changes)
