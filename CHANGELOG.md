@@ -1,5 +1,36 @@
 # Changelog
 
+## Unreleased
+
+### Breaking
+
+- **`AuthForgeConfig` has a new public field, `auto_renew`.** A struct literal that lists every field without `..Default::default()` no longer compiles; add `auto_renew: true` or `..Default::default()`.
+- **Sessions renew by default.** A process that runs longer than the session TTL kept its session only with online check-ins, and lost it at the first check after expiry in the default mode. Now the default mode checks in once (`POST /auth/heartbeat`, priced as a check-in) when a fifth of the session, or two `heartbeat_interval`s, is left, and asks for a new session (`POST /auth/renew`, 1 credit, as a login; never takes a seat) once the session has run out or a check-in is answered `session_expired`; with online check-ins a `session_expired` answer, or a transient failure after the lifetime is over, renews instead of ending the session. A renewal replaces both variable maps. In the default mode only definitive failures are reported. `auto_renew: false` keeps the 2.0.1 behaviour. Needs the `/auth/renew` route on the server; against a server without it (404, transient) a session ends at the end of its lifetime as before.
+- **A plain-http `api_base_url` is refused** unless the host is `localhost`, `127.0.0.1` or `::1`: every request fails with `Other("insecure_api_base_url: ...")` (definitive, listed in `DEFINITIVE_ERROR_CODES`) and nothing is sent. `new()` cannot return an error, so the refusal comes at the first request.
+- **`is_authenticated()` is `false` as soon as the session has expired** (or an offline file's `expiresAt` has passed), not only after the next background check noticed. It never ends the session or calls a callback.
+- **A background check does nothing once the session has ended** (logged out, ended by a definitive failure, offline file): 2.0.1 reported `SessionExpired` for a check on a session that was no longer authenticated.
+
+### Fixes
+
+- **The clocks.** The session's lifetime is its signed `expiresIn` (lowered to `licenseExpiresAt`) minus its signed `timestamp`, so a local clock that is off by a constant (a wrong time zone, a dual-boot offset) no longer shortens or stretches it; the time passed is the larger reading of the wall clock and a monotonic clock, so setting the clock back does not stretch a session and a sleep still counts. A login, check-in or renewal whose lifetime is not positive is refused with `SessionExpired`.
+- **A retry after a lost response sends a fresh nonce.** The transport retry reused the nonce of the attempt whose response was lost; the server had already recorded it and refused the retry as a replay. Every attempt now carries its own nonce, and only a request that got no HTTP response at all is retried.
+- **Check-in responses are bound to the session.** A signed `/auth/heartbeat` response whose `hwid` or `licenseKey` differs from the session's ends it with `signature_mismatch`, as login responses already did.
+- **Dropping the client no longer waits for a check-in in flight** (up to the background timeout, more with retries): it stops the background thread and lets it finish on its own. Stopping now also wakes the thread when the stop comes just before it starts waiting (it could sleep a whole interval), and a check-in waiting to retry is woken and given up.
+- **Windows reads `MachineGuid` in-process** (`RegGetValueW`, 64-bit view) instead of running `reg.exe`: no child process, no dependence on `SystemRoot`. macOS asks `ioreg` twice, 5 s each, before falling back.
+
+### Changes
+
+- `hwid_source()` returns `"machine-id"`, `"legacy"` or `"override"`. Falling back to the legacy fingerprint prints `AuthForge: could not read the OS machine id (<reason>); using the legacy fingerprint as the HWID` once on stderr.
+- A `heartbeat_interval` of half the session TTL or more (`session_ttl_seconds` clamped to 1h to 7d, else 24h) prints `AuthForge: heartbeatInterval <n>s is at least half the session TTL <ttl>s; sessions may lapse between background checks` once at construction.
+- `heartbeat_request_timeout` also applies to `/auth/renew`.
+- `self_ban`'s `blacklist_ip` stays a required argument; the docs now recommend `false` (an IP blacklist blocks everyone behind the address).
+- README and AGENTS.md: check-ins pick up a revocation, an expiry or a device reset; they do not detect two copies of the app (the old wording said "concurrent-use detection"). `LoginResult.expires_in` is the session's end as a Unix time, not seconds remaining.
+
+### Tests
+
+- `cargo test` runs the four shared session scenarios (`session_scenario_vectors.json`) against a local signing server, with the SDK's clocks moved by the test; unit tests cover each renewal and clock rule, the fresh nonce per attempt, the check-in binding, the base-URL rule, a drop during a check-in in flight and a stop during a retry pause.
+- CI runs on Linux, Windows and macOS, with live HWID checks on each (registry, `/etc/machine-id`, `ioreg`), blocking `cargo clippy --all-targets -D warnings`, `cargo fmt --check` and `cargo audit`. The crate was formatted with rustfmt once (no code change).
+
 ## 2.0.1
 
 ### Fixes
