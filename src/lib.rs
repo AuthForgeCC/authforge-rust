@@ -1460,13 +1460,19 @@ impl AuthForgeClient {
 
         let mut rate_attempt = 0;
         let mut network_retried = false;
+        let mut first_attempt = true;
         loop {
+            // Every attempt carries a nonce of its own: the server records a
+            // nonce before it answers, so a retry after a lost response (or
+            // a rate limit) with the same nonce would be a replay. The
+            // response is checked against the nonce of the attempt that got it.
             let mut request_value = base_value.clone();
-            let used_nonce = if rate_attempt > 0 {
-                refresh_nonce(&mut request_value)?
-            } else {
+            let used_nonce = if first_attempt {
                 extract_nonce(&request_value)
+            } else {
+                refresh_nonce(&mut request_value)?
             };
+            first_attempt = false;
 
             let response = agent
                 .post(&url)
@@ -1490,6 +1496,9 @@ impl AuthForgeClient {
                         })?;
                     (status_code, parsed)
                 }
+                // No HTTP response at all (refused, reset, closed before an
+                // answer, timed out): the only case retried once. Any HTTP
+                // response is final, except a rate limit (below).
                 Err(UreqError::Transport(err)) => {
                     if !network_retried {
                         network_retried = true;
@@ -1859,7 +1868,7 @@ mod validate_license_tests {
         })
         .to_string();
         let addr_ok = run_server(ok_body);
-        std::env::set_var("AUTHFORGE_SDK_TEST_NONCE", "nonce-validate-001");
+        TEST_NONCE.with(|nonce| *nonce.borrow_mut() = Some("nonce-validate-001".to_string()));
         let client_ok = AuthForgeClient::new(AuthForgeConfig {
             app_id: "app".into(),
             app_secret: "secret".into(),
@@ -1870,7 +1879,7 @@ mod validate_license_tests {
         let result = client_ok.validate_license("key").expect("validate");
         assert_eq!(result.session_token, "session.validate.token");
         assert!(!client_ok.is_authenticated());
-        std::env::remove_var("AUTHFORGE_SDK_TEST_NONCE");
+        TEST_NONCE.with(|nonce| *nonce.borrow_mut() = None);
 
         // Rotation set: bogus key first, real key second. validate_license
         // must succeed because the *second* key in the trust list matches
@@ -1883,7 +1892,7 @@ mod validate_license_tests {
         })
         .to_string();
         let addr_rotation = run_server(ok_body_rotation);
-        std::env::set_var("AUTHFORGE_SDK_TEST_NONCE", "nonce-validate-001");
+        TEST_NONCE.with(|nonce| *nonce.borrow_mut() = Some("nonce-validate-001".to_string()));
         let client_rotation = AuthForgeClient::new(AuthForgeConfig {
             app_id: "app".into(),
             app_secret: "secret".into(),
@@ -1898,7 +1907,7 @@ mod validate_license_tests {
             .validate_license("key")
             .expect("validate with rotation set");
         assert_eq!(rotation_result.session_token, "session.validate.token");
-        std::env::remove_var("AUTHFORGE_SDK_TEST_NONCE");
+        TEST_NONCE.with(|nonce| *nonce.borrow_mut() = None);
 
         let err_body = r#"{"status":"invalid_key","error":"invalid_key"}"#.to_string();
         let addr_err = run_server(err_body);
@@ -3240,13 +3249,6 @@ fn generate_nonce() -> Result<String, AuthForgeError> {
     #[cfg(test)]
     if let Some(v) = TEST_NONCE.with(|nonce| nonce.borrow().clone()) {
         return Ok(v);
-    }
-    #[cfg(test)]
-    if let Ok(v) = std::env::var("AUTHFORGE_SDK_TEST_NONCE") {
-        let trimmed = v.trim();
-        if !trimmed.is_empty() {
-            return Ok(trimmed.to_string());
-        }
     }
 
     random_nonce()

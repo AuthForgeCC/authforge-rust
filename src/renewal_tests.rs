@@ -649,3 +649,40 @@ fn a_renewal_in_flight_cannot_touch_a_replaced_session() {
         assert_eq!(session.client.get_app_variables(), None);
     }
 }
+
+#[test]
+fn every_attempt_carries_a_fresh_nonce() {
+    // A lost response or a rate limit: the retry has a nonce of its own, and
+    // the answer is checked against the nonce of the attempt that got it.
+    let retried = [
+        Reply::Drop,
+        Reply::error(429, "rate_limited"),
+        Reply::Raw {
+            status: 429,
+            body: r#"{"status":"failed"}"#.to_string(),
+        },
+    ];
+    for first in retried {
+        let session = Session::start(|_| {});
+        session.server.script(vec![first, Reply::success(3600)]);
+        session.client.login(LICENSE_KEY).expect("login");
+        let requests = session.server.take_requests();
+        assert_eq!(paths(&requests), ["/auth/validate", "/auth/validate"]);
+        assert_ne!(requests[0].body["nonce"], requests[1].body["nonce"]);
+    }
+    // Any other HTTP answer is final: no second attempt.
+    let final_answers = [
+        Reply::Raw {
+            status: 502,
+            body: "Bad Gateway".to_string(),
+        },
+        Reply::error(500, "system_error"),
+        Reply::error(429, "no_credits"),
+    ];
+    for answer in final_answers {
+        let session = Session::start(|_| {});
+        session.server.script(vec![answer]);
+        session.client.login(LICENSE_KEY).expect_err("login");
+        assert_eq!(session.server.take_requests().len(), 1);
+    }
+}
