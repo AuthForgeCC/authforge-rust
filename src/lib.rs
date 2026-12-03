@@ -20,7 +20,7 @@ mod offline;
 pub use offline::{
     format_activation_request, parse_iso8601_ms, parse_license_file, verify_license_file,
     ActivationRequestOptions, OfflineHwidPolicy, OfflineLicense, OfflineLicenseError,
-    ParsedLicenseFile, VerifyLicenseFileOptions, OFFLINE_LICENSE_FILE_VERSION
+    ParsedLicenseFile, VerifyLicenseFileOptions, OFFLINE_LICENSE_FILE_VERSION,
 };
 
 const DEFAULT_API_BASE_URL: &str = "https://auth.authforge.cc";
@@ -38,10 +38,12 @@ pub type FailureCallback = dyn Fn(&str) + Send + Sync;
 pub type HeartbeatFailureCallback = dyn Fn(&AuthForgeError) + Send + Sync;
 
 #[derive(Debug, Clone)]
-#[deprecated(note = "use online_heartbeat: true for online check-ins; the default is the grace period behavior")]
+#[deprecated(
+    note = "use online_heartbeat: true for online check-ins; the default is the grace period behavior"
+)]
 pub enum HeartbeatMode {
     Local,
-    Server
+    Server,
 }
 
 pub struct AuthForgeConfig {
@@ -63,7 +65,9 @@ pub struct AuthForgeConfig {
     /// [`Self::online_heartbeat`]. `HeartbeatMode::Server` still maps to
     /// online check-ins at construction; `HeartbeatMode::Local` matches the
     /// default grace period behavior.
-    #[deprecated(note = "use online_heartbeat: true for online check-ins; the default is the grace period behavior")]
+    #[deprecated(
+        note = "use online_heartbeat: true for online check-ins; the default is the grace period behavior"
+    )]
     #[allow(deprecated)]
     pub heartbeat_mode: HeartbeatMode,
     /// Opt into online check-ins: periodic `POST /auth/heartbeat` calls for
@@ -97,7 +101,7 @@ pub struct AuthForgeConfig {
     /// means "use the server default" (24h today). Server clamps to
     /// `[3600, 604800]` (1h to 7d); out-of-range values are silently clamped.
     pub session_ttl_seconds: Option<u64>,
-    pub hwid_override: Option<String>
+    pub hwid_override: Option<String>,
 }
 
 impl Default for AuthForgeConfig {
@@ -117,7 +121,7 @@ impl Default for AuthForgeConfig {
             request_timeout: 15,
             heartbeat_request_timeout: None,
             session_ttl_seconds: None,
-            hwid_override: None
+            hwid_override: None,
         }
     }
 }
@@ -133,7 +137,7 @@ pub struct LoginResult {
     pub license_label: Option<String>,
     pub app_variables: Option<HashMap<String, Value>>,
     pub license_variables: Option<HashMap<String, Value>>,
-    pub request_id: String
+    pub request_id: String,
 }
 
 #[derive(Debug, Clone)]
@@ -159,7 +163,7 @@ pub enum AuthForgeError {
     /// different HWID or license key than this client sent.
     SignatureMismatch,
     NetworkError(String),
-    Other(String)
+    Other(String),
 }
 
 impl AuthForgeError {
@@ -196,7 +200,7 @@ impl AuthForgeError {
                     "network_error"
                 }
             }
-            Self::Other(detail) => detail.split(':').next().unwrap_or_default().trim()
+            Self::Other(detail) => detail.split(':').next().unwrap_or_default().trim(),
         }
     }
 
@@ -218,11 +222,13 @@ impl AuthForgeError {
 impl fmt::Display for AuthForgeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NetworkError(detail) | Self::Other(detail) if !detail.starts_with(self.code()) => {
+            Self::NetworkError(detail) | Self::Other(detail)
+                if !detail.starts_with(self.code()) =>
+            {
                 write!(f, "{}: {detail}", self.code())
             }
             Self::NetworkError(detail) | Self::Other(detail) => f.write_str(detail),
-            _ => f.write_str(self.code())
+            _ => f.write_str(self.code()),
         }
     }
 }
@@ -246,7 +252,7 @@ pub const DEFINITIVE_ERROR_CODES: &[&str] = &[
     "offline_activation_requires_perpetual",
     "offline_activation_requires_seats",
     "offline_activation_limit_reached",
-    "offline_file_rejected"
+    "offline_file_rejected",
 ];
 
 /// Classifies an [`AuthForgeError::code`] value: `false` for the codes in
@@ -275,7 +281,7 @@ struct RuntimeConfig {
     heartbeat_request_timeout: u64,
     on_failure: Option<Arc<FailureCallback>>,
     on_heartbeat_failure: Option<Arc<HeartbeatFailureCallback>>,
-    session_ttl_seconds: Option<u64>
+    session_ttl_seconds: Option<u64>,
 }
 
 /// How the client authenticated: a server session from [`AuthForgeClient::login`]
@@ -283,7 +289,7 @@ struct RuntimeConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionKind {
     Online,
-    Offline
+    Offline,
 }
 
 #[derive(Debug, Clone)]
@@ -302,7 +308,7 @@ struct SessionState {
     offline_license: Option<OfflineLicense>,
     /// Bumped by `logout` and `login` (and kept by `clear`) so a heartbeat
     /// still in flight for an earlier session never writes to the current one.
-    generation: u64
+    generation: u64,
 }
 
 impl SessionState {
@@ -325,7 +331,7 @@ enum SigningContext<'a> {
     /// of the request it answers.
     Validate { license_key: &'a str },
     /// `/auth/heartbeat`: the signed payload carries neither.
-    Heartbeat
+    Heartbeat,
 }
 
 struct ClientInner {
@@ -338,7 +344,7 @@ struct ClientInner {
     heartbeat_wake_cvar: Condvar,
     heartbeat_handle: Mutex<Option<JoinHandle<()>>>,
     sleep: fn(Duration),
-    warn: fn(&str)
+    warn: fn(&str),
 }
 
 impl ClientInner {
@@ -373,7 +379,7 @@ pub struct AuthForgeClient {
     inner: Arc<ClientInner>,
     /// Set on the heartbeat thread's own handle so dropping it when the
     /// thread exits doesn't stop (and join) the worker it belongs to.
-    worker: bool
+    worker: bool,
 }
 
 #[derive(Deserialize)]
@@ -387,7 +393,7 @@ struct SignedResponse {
     /// whether this machine already had it. Kept as raw JSON so an odd value
     /// never breaks parsing of the other endpoints' responses.
     file: Option<Value>,
-    replay: Option<Value>
+    replay: Option<Value>,
 }
 
 #[derive(Deserialize, Serialize, Clone)]
@@ -405,7 +411,7 @@ struct SignedPayload {
     app_variables: Option<HashMap<String, Value>>,
     license_variables: Option<HashMap<String, Value>>,
     #[serde(flatten)]
-    other: HashMap<String, Value>
+    other: HashMap<String, Value>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -417,7 +423,7 @@ struct ValidateRequest<'a> {
     hwid: &'a str,
     nonce: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
-    ttl_seconds: Option<u64>
+    ttl_seconds: Option<u64>,
 }
 
 /// Body of `POST /auth/offline/activate`: exactly these five fields.
@@ -428,7 +434,7 @@ struct OfflineActivateRequest<'a> {
     app_secret: &'a str,
     license_key: &'a str,
     hwid: &'a str,
-    nonce: &'a str
+    nonce: &'a str,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -437,7 +443,7 @@ struct HeartbeatRequest<'a> {
     app_id: &'a str,
     session_token: &'a str,
     nonce: &'a str,
-    hwid: &'a str
+    hwid: &'a str,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -450,7 +456,7 @@ struct SelfBanPreSessionRequest<'a> {
     nonce: &'a str,
     revoke_license: bool,
     blacklist_hwid: bool,
-    blacklist_ip: bool
+    blacklist_ip: bool,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -461,7 +467,7 @@ struct SelfBanPostSessionRequest<'a> {
     hwid: &'a str,
     revoke_license: bool,
     blacklist_hwid: bool,
-    blacklist_ip: bool
+    blacklist_ip: bool,
 }
 
 fn license_expires_from_payload(value: &Option<Value>) -> Option<String> {
@@ -469,7 +475,7 @@ fn license_expires_from_payload(value: &Option<Value>) -> Option<String> {
         None => None,
         Some(Value::Null) => Some(String::new()),
         Some(Value::String(s)) => Some(s.clone()),
-        _ => None
+        _ => None,
     }
 }
 
@@ -510,11 +516,11 @@ impl AuthForgeClient {
             },
             heartbeat_request_timeout: match config.heartbeat_request_timeout {
                 None | Some(0) => 8,
-                Some(secs) => secs
+                Some(secs) => secs,
             },
             on_failure,
             on_heartbeat_failure,
-            session_ttl_seconds: config.session_ttl_seconds
+            session_ttl_seconds: config.session_ttl_seconds,
         };
 
         let inner = ClientInner {
@@ -530,19 +536,19 @@ impl AuthForgeClient {
                 app_variables: None,
                 license_variables: None,
                 offline_license: None,
-                generation: 0
+                generation: 0,
             })),
             stop_signal: Arc::new(AtomicBool::new(false)),
             heartbeat_wake: Mutex::new(()),
             heartbeat_wake_cvar: Condvar::new(),
             heartbeat_handle: Mutex::new(None),
             sleep: thread::sleep,
-            warn: warn_to_stderr
+            warn: warn_to_stderr,
         };
 
         Self {
             inner: Arc::new(inner),
-            worker: false
+            worker: false,
         }
     }
 
@@ -588,7 +594,7 @@ impl AuthForgeClient {
         session_token: Option<&str>,
         revoke_license: bool,
         blacklist_hwid: bool,
-        blacklist_ip: bool
+        blacklist_ip: bool,
     ) -> Result<(), AuthForgeError> {
         let (current_session, current_license, current_kind) = {
             let state = self
@@ -599,7 +605,7 @@ impl AuthForgeClient {
             (
                 state.session_token.clone(),
                 state.license_key.clone(),
-                state.session_kind
+                state.session_kind,
             )
         };
 
@@ -630,16 +636,18 @@ impl AuthForgeClient {
                 hwid: &self.inner.hwid,
                 revoke_license,
                 blacklist_hwid,
-                blacklist_ip
+                blacklist_ip,
             };
             let (response, _) = self.post_json(
                 "/auth/selfban",
                 &request,
                 true,
-                self.inner.cfg.request_timeout
+                self.inner.cfg.request_timeout,
             )?;
             if !is_success_status(&response.status) {
-                let code = response.error.unwrap_or_else(|| "unknown_error".to_string());
+                let code = response
+                    .error
+                    .unwrap_or_else(|| "unknown_error".to_string());
                 return Err(map_server_error(&code));
             }
             return Ok(());
@@ -661,16 +669,18 @@ impl AuthForgeClient {
             // Pre-session self-ban cannot revoke licenses.
             revoke_license: false,
             blacklist_hwid,
-            blacklist_ip
+            blacklist_ip,
         };
         let (response, _) = self.post_json(
             "/auth/selfban",
             &request,
             true,
-            self.inner.cfg.request_timeout
+            self.inner.cfg.request_timeout,
         )?;
         if !is_success_status(&response.status) {
-            let code = response.error.unwrap_or_else(|| "unknown_error".to_string());
+            let code = response
+                .error
+                .unwrap_or_else(|| "unknown_error".to_string());
             return Err(map_server_error(&code));
         }
         Ok(())
@@ -702,7 +712,7 @@ impl AuthForgeClient {
                     && match state.session_kind {
                         Some(SessionKind::Online) => state.session_token.is_some(),
                         Some(SessionKind::Offline) => true,
-                        None => false
+                        None => false,
                     }
             })
             .unwrap_or(false)
@@ -759,7 +769,8 @@ impl AuthForgeClient {
     pub fn create_activation_request(&self, opts: ActivationRequestOptions) -> String {
         let created_at = opts.created_at.unwrap_or_else(offline::now_iso_ms);
         let machine_name = if opts.include_machine_name {
-            opts.machine_name.or_else(|| hostname::get().ok().and_then(|h| h.into_string().ok()))
+            opts.machine_name
+                .or_else(|| hostname::get().ok().and_then(|h| h.into_string().ok()))
         } else {
             None
         };
@@ -786,7 +797,7 @@ impl AuthForgeClient {
                 .state
                 .lock()
                 .ok()
-                .and_then(|state| state.license_key.clone())
+                .and_then(|state| state.license_key.clone()),
         };
         format_activation_request(
             &self.inner.cfg.app_id,
@@ -795,7 +806,7 @@ impl AuthForgeClient {
             machine_name.as_deref(),
             os.as_deref(),
             sdk.as_deref(),
-            license_key.as_deref()
+            license_key.as_deref(),
         )
     }
 
@@ -811,20 +822,28 @@ impl AuthForgeClient {
     ///
     /// Failures are returned as [`OfflineLicenseError`] and echoed to
     /// `on_failure` as `offline_login_failed: <code>`.
-    pub fn login_from_file(&self, path_or_text: &str) -> Result<OfflineLicense, OfflineLicenseError> {
+    pub fn login_from_file(
+        &self,
+        path_or_text: &str,
+    ) -> Result<OfflineLicense, OfflineLicenseError> {
         let text = read_license_file_input(path_or_text).inspect_err(|err| {
             self.notify_failure(&format!("offline_login_failed: {err}"));
         })?;
-        let lic = self.verify_license_file_text(&text, None).inspect_err(|err| {
-            self.notify_failure(&format!("offline_login_failed: {}", err.code()));
-        })?;
+        let lic = self
+            .verify_license_file_text(&text, None)
+            .inspect_err(|err| {
+                self.notify_failure(&format!("offline_login_failed: {}", err.code()));
+            })?;
         self.apply_offline_license(&lic);
         Ok(lic)
     }
 
     /// Verify a `.authforge` file (filesystem path or armored text) with this
     /// client's app id, public key(s) and HWID, without touching session state.
-    pub fn verify_license_file(&self, path_or_text: &str) -> Result<OfflineLicense, OfflineLicenseError> {
+    pub fn verify_license_file(
+        &self,
+        path_or_text: &str,
+    ) -> Result<OfflineLicense, OfflineLicenseError> {
         let text = read_license_file_input(path_or_text)?;
         self.verify_license_file_text(&text, None)
     }
@@ -867,12 +886,21 @@ impl AuthForgeClient {
     /// On any error nothing is written to `path` and session state is left
     /// as it was: an existing session is not logged out, and a client that
     /// was not authenticated stays unauthenticated.
-    pub fn activate_offline(&self, license_key: &str, path: Option<&Path>) -> Result<(), AuthForgeError> {
-        self.activate_offline_inner(license_key, path).map(|_replay| ())
+    pub fn activate_offline(
+        &self,
+        license_key: &str,
+        path: Option<&Path>,
+    ) -> Result<(), AuthForgeError> {
+        self.activate_offline_inner(license_key, path)
+            .map(|_replay| ())
     }
 
     /// [`Self::activate_offline`], returning the server's `replay` flag.
-    fn activate_offline_inner(&self, license_key: &str, path: Option<&Path>) -> Result<bool, AuthForgeError> {
+    fn activate_offline_inner(
+        &self,
+        license_key: &str,
+        path: Option<&Path>,
+    ) -> Result<bool, AuthForgeError> {
         // Same fail-fast order in every SDK: license key, then app secret.
         if license_key.trim().is_empty() {
             return Err(AuthForgeError::InvalidKey);
@@ -890,7 +918,7 @@ impl AuthForgeClient {
             app_secret: &self.inner.cfg.app_secret,
             license_key,
             hwid: &self.inner.hwid,
-            nonce: &nonce
+            nonce: &nonce,
         };
         // Errors are reported only through the return value: no `on_failure`,
         // not even for network failures.
@@ -898,7 +926,7 @@ impl AuthForgeClient {
             "/auth/offline/activate",
             &request,
             false,
-            self.inner.cfg.request_timeout
+            self.inner.cfg.request_timeout,
         )?;
         if !is_success_status(&response.status) {
             return Err(server_verdict_error(response.error));
@@ -908,26 +936,32 @@ impl AuthForgeClient {
             .as_ref()
             .and_then(Value::as_str)
             .filter(|file| !file.trim().is_empty())
-            .ok_or_else(|| AuthForgeError::Other("unexpected_response: success without a file".to_string()))?;
+            .ok_or_else(|| {
+                AuthForgeError::Other("unexpected_response: success without a file".to_string())
+            })?;
 
         // The file is the signed artifact; check it before writing anything.
         // The verifier's reason goes in the message only: its `hwid_mismatch`
         // must not be confused with the server's (no free seat).
-        let lic = self
-            .verify_license_file_text(file, None)
-            .map_err(|err| AuthForgeError::Other(format!("offline_file_rejected: {}", err.code())))?;
+        let lic = self.verify_license_file_text(file, None).map_err(|err| {
+            AuthForgeError::Other(format!("offline_file_rejected: {}", err.code()))
+        })?;
         if let Some(path) = path {
             offline::write_file_atomic(path, file.as_bytes())
                 .map_err(|err| AuthForgeError::Other(format!("file_write_failed: {err}")))?;
         }
         self.apply_offline_license(&lic);
-        Ok(response.replay.as_ref().and_then(Value::as_bool).unwrap_or(false))
+        Ok(response
+            .replay
+            .as_ref()
+            .and_then(Value::as_bool)
+            .unwrap_or(false))
     }
 
     fn verify_license_file_text(
         &self,
         text: &str,
-        now_epoch_ms: Option<i64>
+        now_epoch_ms: Option<i64>,
     ) -> Result<OfflineLicense, OfflineLicenseError> {
         verify_license_file(
             text,
@@ -935,8 +969,8 @@ impl AuthForgeClient {
                 app_id: self.inner.cfg.app_id.clone(),
                 public_keys: self.inner.cfg.public_keys.clone(),
                 hwid: Some(self.inner.hwid.clone()),
-                now_epoch_ms
-            }
+                now_epoch_ms,
+            },
         )
     }
 
@@ -976,7 +1010,7 @@ impl AuthForgeClient {
     fn validate_payload_only(
         &self,
         license_key: &str,
-        invoke_on_network_failure: bool
+        invoke_on_network_failure: bool,
     ) -> Result<(LoginResult, SignedPayload), AuthForgeError> {
         let nonce = generate_nonce()?;
         let request = ValidateRequest {
@@ -985,19 +1019,19 @@ impl AuthForgeClient {
             license_key,
             hwid: &self.inner.hwid,
             nonce: &nonce,
-            ttl_seconds: self.inner.cfg.session_ttl_seconds
+            ttl_seconds: self.inner.cfg.session_ttl_seconds,
         };
 
         let (response, used_nonce) = self.post_json(
             "/auth/validate",
             &request,
             invoke_on_network_failure,
-            self.inner.cfg.request_timeout
+            self.inner.cfg.request_timeout,
         )?;
         let payload = self.verify_signed_response(
             response,
             used_nonce.as_deref().unwrap_or(&nonce),
-            SigningContext::Validate { license_key }
+            SigningContext::Validate { license_key },
         )?;
         let request_id = payload.request_id.clone().unwrap_or_default();
 
@@ -1011,7 +1045,7 @@ impl AuthForgeClient {
             license_label: payload.license_label.clone(),
             app_variables: payload.app_variables.clone(),
             license_variables: payload.license_variables.clone(),
-            request_id
+            request_id,
         };
         Ok((result, payload))
     }
@@ -1060,7 +1094,7 @@ impl AuthForgeClient {
             app_id: &self.inner.cfg.app_id,
             session_token: &session_token,
             nonce: &nonce,
-            hwid: &self.inner.hwid
+            hwid: &self.inner.hwid,
         };
 
         // Network failures surface once, through the heartbeat failure callback.
@@ -1068,7 +1102,7 @@ impl AuthForgeClient {
             "/auth/heartbeat",
             &request,
             false,
-            self.inner.cfg.heartbeat_request_timeout
+            self.inner.cfg.heartbeat_request_timeout,
         )?;
         if self.is_stale_heartbeat(generation) {
             return Ok(());
@@ -1079,7 +1113,7 @@ impl AuthForgeClient {
         let payload = self.verify_signed_response(
             response,
             used_nonce.as_deref().unwrap_or(&nonce),
-            SigningContext::Heartbeat
+            SigningContext::Heartbeat,
         )?;
         let session_data = serde_json::to_value(&payload).unwrap_or(Value::Null);
         let session_token = payload.session_token;
@@ -1130,7 +1164,7 @@ impl AuthForgeClient {
         path: &str,
         body: &T,
         invoke_on_network_failure: bool,
-        timeout_secs: u64
+        timeout_secs: u64,
     ) -> Result<(SignedResponse, Option<String>), AuthForgeError> {
         let agent = build_agent(timeout_secs);
         let url = format!("{}{}", self.inner.cfg.api_base_url, path);
@@ -1154,14 +1188,19 @@ impl AuthForgeClient {
             let (status_code, parsed) = match response {
                 Ok(resp) => {
                     let status_code = resp.status();
-                    (status_code, parse_signed_response(resp.into_string().unwrap_or_default())?)
+                    (
+                        status_code,
+                        parse_signed_response(resp.into_string().unwrap_or_default())?,
+                    )
                 }
                 Err(UreqError::Status(status_code, response)) => {
                     let body_text = response.into_string().unwrap_or_default();
                     let parsed = parse_signed_response(body_text)
                         .ok()
                         .filter(|parsed| !parsed.status.is_null() || parsed.error.is_some())
-                        .ok_or_else(|| AuthForgeError::Other(format!("http_error_{status_code}")))?;
+                        .ok_or_else(|| {
+                            AuthForgeError::Other(format!("http_error_{status_code}"))
+                        })?;
                     (status_code, parsed)
                 }
                 Err(UreqError::Transport(err)) => {
@@ -1185,7 +1224,10 @@ impl AuthForgeClient {
             };
             // no_credits / app_burn_cap_reached / demo_quota_exceeded also use
             // HTTP 429 but are not worth retrying; only retry a genuine rate limit.
-            let has_error_code = parsed.error.as_deref().is_some_and(|code| !code.trim().is_empty());
+            let has_error_code = parsed
+                .error
+                .as_deref()
+                .is_some_and(|code| !code.trim().is_empty());
             let is_rate_limited = response_error_code(&parsed).as_deref() == Some("rate_limited")
                 || (status_code == 429 && !has_error_code);
             if is_rate_limited && rate_attempt < 2 {
@@ -1205,7 +1247,7 @@ impl AuthForgeClient {
         &self,
         response: SignedResponse,
         expected_nonce: &str,
-        context: SigningContext<'_>
+        context: SigningContext<'_>,
     ) -> Result<SignedPayload, AuthForgeError> {
         if !is_success_status(&response.status) {
             return Err(server_verdict_error(response.error));
@@ -1265,7 +1307,7 @@ impl AuthForgeClient {
 
         let client = AuthForgeClient {
             inner: Arc::clone(&self.inner),
-            worker: true
+            worker: true,
         };
         let interval = self.inner.cfg.heartbeat_interval;
         // Held across spawn so the worker can't check whether it is still
@@ -1312,7 +1354,7 @@ impl AuthForgeClient {
         };
         let err = match result {
             Ok(()) => return true,
-            Err(err) => err
+            Err(err) => err,
         };
         if self.is_stale_heartbeat(generation) {
             return false;
@@ -1437,7 +1479,7 @@ impl Clone for AuthForgeClient {
     fn clone(&self) -> Self {
         Self {
             inner: Arc::clone(&self.inner),
-            worker: false
+            worker: false,
         }
     }
 }
@@ -1478,7 +1520,7 @@ mod mock_http {
             }
             match stream.read(&mut buf) {
                 Ok(0) | Err(_) => return data,
-                Ok(read) => data.extend_from_slice(&buf[..read])
+                Ok(read) => data.extend_from_slice(&buf[..read]),
             }
         }
     }
@@ -1687,8 +1729,8 @@ mod heartbeat_tests {
             reached: mpsc::Sender<()>,
             release: mpsc::Receiver<()>,
             status: u16,
-            body: String
-        }
+            body: String,
+        },
     }
 
     fn raw(status: u16, body: &str) -> Reply {
@@ -1702,7 +1744,7 @@ mod heartbeat_tests {
     /// Serves one scripted reply per connection, then closes the port.
     struct MockServer {
         url: String,
-        requests: Arc<AtomicUsize>
+        requests: Arc<AtomicUsize>,
     }
 
     impl MockServer {
@@ -1730,7 +1772,7 @@ mod heartbeat_tests {
                             reached,
                             release,
                             status,
-                            body
+                            body,
                         } => {
                             let _ = reached.send(());
                             let _ = release.recv_timeout(WAIT);
@@ -1763,7 +1805,13 @@ mod heartbeat_tests {
     }
 
     fn session_token(client: &AuthForgeClient) -> Option<String> {
-        client.inner.state.lock().expect("state").session_token.clone()
+        client
+            .inner
+            .state
+            .lock()
+            .expect("state")
+            .session_token
+            .clone()
     }
 
     fn client_with(url: &str, configure: impl FnOnce(&mut AuthForgeConfig)) -> AuthForgeClient {
@@ -1788,7 +1836,7 @@ mod heartbeat_tests {
     struct Harness {
         client: AuthForgeClient,
         server: MockServer,
-        failures: Arc<Mutex<Vec<AuthForgeError>>>
+        failures: Arc<Mutex<Vec<AuthForgeError>>>,
     }
 
     impl Harness {
@@ -1809,7 +1857,7 @@ mod heartbeat_tests {
             Self {
                 client,
                 server,
-                failures
+                failures,
             }
         }
 
@@ -1832,7 +1880,10 @@ mod heartbeat_tests {
             assert!(failure.is_fatal(), "{failure:?}");
             assert!(!self.client.is_authenticated(), "{code}");
             assert_eq!(session_token(&self.client), None, "{code}");
-            assert!(self.client.inner.stop_signal.load(Ordering::SeqCst), "{code}");
+            assert!(
+                self.client.inner.stop_signal.load(Ordering::SeqCst),
+                "{code}"
+            );
             assert_eq!(self.server.requests(), requests, "{code}");
         }
 
@@ -1842,7 +1893,11 @@ mod heartbeat_tests {
             assert_eq!(failure.code(), code, "{failure:?}");
             assert!(failure.is_transient(), "{failure:?}");
             assert!(self.client.is_authenticated(), "{code}");
-            assert_eq!(session_token(&self.client).as_deref(), Some(SEED_TOKEN), "{code}");
+            assert_eq!(
+                session_token(&self.client).as_deref(),
+                Some(SEED_TOKEN),
+                "{code}"
+            );
             assert_eq!(self.server.requests(), requests, "{code}");
         }
     }
@@ -1857,7 +1912,7 @@ mod heartbeat_tests {
             ("app_disabled", 403),
             ("session_expired", 401),
             ("invalid_app", 401),
-            ("malformed_request", 400)
+            ("malformed_request", 400),
         ];
         for (code, status) in cases {
             for status in [status, 200] {
@@ -1871,7 +1926,10 @@ mod heartbeat_tests {
 
     #[test]
     fn verdict_status_and_code_are_normalized() {
-        let harness = Harness::new(vec![raw(200, r#"{"status":" FAILED ","error":" Revoked "}"#)]);
+        let harness = Harness::new(vec![raw(
+            200,
+            r#"{"status":" FAILED ","error":" Revoked "}"#,
+        )]);
         let keep_checking = harness.tick();
         harness.assert_fatal(keep_checking, "revoked", 1);
     }
@@ -1883,7 +1941,10 @@ mod heartbeat_tests {
         assert_eq!(err.code(), "malformed_request");
         assert_eq!(err.to_string(), "malformed_request");
         assert!(err.is_fatal());
-        assert!(matches!(map_server_error("bad_request"), AuthForgeError::BadRequest));
+        assert!(matches!(
+            map_server_error("bad_request"),
+            AuthForgeError::BadRequest
+        ));
     }
 
     #[test]
@@ -1898,11 +1959,14 @@ mod heartbeat_tests {
         let harness = Harness::new(vec![
             failed(429, "rate_limited"),
             failed(429, "rate_limited"),
-            failed(429, "rate_limited")
+            failed(429, "rate_limited"),
         ]);
         let keep_checking = harness.tick();
         harness.assert_transient(keep_checking, "rate_limited", 3);
-        assert_eq!(take_sleeps(), vec![Duration::from_secs(2), Duration::from_secs(5)]);
+        assert_eq!(
+            take_sleeps(),
+            vec![Duration::from_secs(2), Duration::from_secs(5)]
+        );
     }
 
     #[test]
@@ -1915,7 +1979,7 @@ mod heartbeat_tests {
             ("app_burn_cap_reached", 429),
             ("bad_request", 400),
             ("invalid_key", 401),
-            ("brand_new_code", 403)
+            ("brand_new_code", 403),
         ];
         for (code, status) in cases {
             let harness = Harness::new(vec![failed(status, code)]);
@@ -1936,7 +2000,7 @@ mod heartbeat_tests {
             (200, "", "invalid_json_response"),
             (200, "not json", "invalid_json_response"),
             (200, r#"["failed","revoked"]"#, "invalid_json_response"),
-            (200, "null", "invalid_json_response")
+            (200, "null", "invalid_json_response"),
         ];
         for (status, body, code) in cases {
             let harness = Harness::new(vec![raw(status, body)]);
@@ -1954,7 +2018,7 @@ mod heartbeat_tests {
             (200, r#"{"status":"revoked"}"#),
             (200, r#"{"status":"failed"}"#),
             (410, r#"{"status":"failed","error":"  "}"#),
-            (200, r#"{"status":false,"error":"revoked"}"#)
+            (200, r#"{"status":false,"error":"revoked"}"#),
         ];
         for (status, body) in cases {
             let harness = Harness::new(vec![raw(status, body)]);
@@ -1998,13 +2062,18 @@ mod heartbeat_tests {
     #[test]
     fn timeout_is_transient_and_reported_once() {
         let harness = Harness::with(
-            vec![Reply::Hang(Duration::from_secs(4)), Reply::Hang(Duration::from_secs(4))],
-            |config| config.heartbeat_request_timeout = Some(1)
+            vec![
+                Reply::Hang(Duration::from_secs(4)),
+                Reply::Hang(Duration::from_secs(4)),
+            ],
+            |config| config.heartbeat_request_timeout = Some(1),
         );
         let keep_checking = harness.tick();
         harness.assert_transient(keep_checking, "timeout", 2);
         let failure = harness.only_failure();
-        assert!(matches!(&failure, AuthForgeError::NetworkError(detail) if detail.starts_with("timeout: ")));
+        assert!(
+            matches!(&failure, AuthForgeError::NetworkError(detail) if detail.starts_with("timeout: "))
+        );
         assert_eq!(take_sleeps(), vec![Duration::from_secs(2)]);
     }
 
@@ -2014,20 +2083,26 @@ mod heartbeat_tests {
         seed_session(&harness.client, SEED_TOKEN, epoch_now() - 1);
         let keep_checking = harness.tick();
         harness.assert_fatal(keep_checking, "session_expired", 1);
-        assert!(matches!(harness.only_failure(), AuthForgeError::SessionExpired));
+        assert!(matches!(
+            harness.only_failure(),
+            AuthForgeError::SessionExpired
+        ));
     }
 
     #[test]
     fn success_after_transient_failure_refreshes_the_session() {
         let harness = Harness::new(vec![
             failed(500, "system_error"),
-            raw(200, &signed_body("heartbeat_success"))
+            raw(200, &signed_body("heartbeat_success")),
         ]);
         assert!(harness.tick());
         assert!(harness.tick());
         assert_eq!(harness.only_failure().code(), "system_error");
         assert!(harness.client.is_authenticated());
-        assert_eq!(session_token(&harness.client).as_deref(), Some("session.heartbeat.token"));
+        assert_eq!(
+            session_token(&harness.client).as_deref(),
+            Some("session.heartbeat.token")
+        );
         assert_eq!(
             harness.client.inner.state.lock().expect("state").expires_in,
             Some(1_900_000_300)
@@ -2044,10 +2119,19 @@ mod heartbeat_tests {
         seed_session(&harness.client, SEED_TOKEN, epoch_now() - 1);
         let keep_checking = harness.tick();
         harness.assert_fatal(keep_checking, "session_expired", 0);
-        assert!(matches!(harness.only_failure(), AuthForgeError::SessionExpired));
+        assert!(matches!(
+            harness.only_failure(),
+            AuthForgeError::SessionExpired
+        ));
 
         let harness = Harness::with(Vec::new(), |config| config.online_heartbeat = false);
-        harness.client.inner.state.lock().expect("state").authenticated = false;
+        harness
+            .client
+            .inner
+            .state
+            .lock()
+            .expect("state")
+            .authenticated = false;
         let keep_checking = harness.tick();
         harness.assert_fatal(keep_checking, "session_expired", 0);
     }
@@ -2064,7 +2148,10 @@ mod heartbeat_tests {
         });
         use_heartbeat_nonce();
         assert!(!client.heartbeat_tick());
-        assert_eq!(*messages.lock().expect("messages"), vec!["revoked".to_string()]);
+        assert_eq!(
+            *messages.lock().expect("messages"),
+            vec!["revoked".to_string()]
+        );
         assert!(!client.is_authenticated());
     }
 
@@ -2077,7 +2164,10 @@ mod heartbeat_tests {
         assert!(client.heartbeat_tick());
         assert_eq!(
             take_warnings(),
-            vec!["AuthForge: background check failed (system_error); retrying next interval".to_string()]
+            vec![
+                "AuthForge: background check failed (system_error); retrying next interval"
+                    .to_string()
+            ]
         );
         assert!(client.is_authenticated());
         assert_eq!(session_token(&client).as_deref(), Some(SEED_TOKEN));
@@ -2089,7 +2179,7 @@ mod heartbeat_tests {
     fn without_callbacks_a_definitive_failure_ends_the_session_silently() {
         let cases = [
             (failed(410, "revoked"), epoch_now() + 3600),
-            (failed(503, "system_error"), epoch_now() - 1)
+            (failed(503, "system_error"), epoch_now() - 1),
         ];
         for (reply, expires_in) in cases {
             let server = MockServer::start(vec![reply]);
@@ -2133,7 +2223,7 @@ mod heartbeat_tests {
             "state_lock_failed",
             "missing_payload",
             "brand_new_code",
-            ""
+            "",
         ] {
             assert!(is_transient_error_code(code), "{code}");
         }
@@ -2156,7 +2246,10 @@ mod heartbeat_tests {
 
     #[test]
     fn callback_can_logout_and_query_the_client() {
-        for (reply, fatal) in [(failed(500, "system_error"), false), (failed(403, "revoked"), true)] {
+        for (reply, fatal) in [
+            (failed(500, "system_error"), false),
+            (failed(403, "revoked"), true),
+        ] {
             let server = MockServer::start(vec![reply]);
             let slot = Arc::new(Mutex::new(None::<AuthForgeClient>));
             let (seen_tx, seen_rx) = mpsc::channel::<(bool, bool)>();
@@ -2180,7 +2273,9 @@ mod heartbeat_tests {
                 use_heartbeat_nonce();
                 let _ = done_tx.send(ticker.heartbeat_tick());
             });
-            let keep_checking = done_rx.recv_timeout(WAIT).expect("tick finished without deadlock");
+            let keep_checking = done_rx
+                .recv_timeout(WAIT)
+                .expect("tick finished without deadlock");
             let (before, after) = seen_rx.recv_timeout(WAIT).expect("callback ran");
             assert_eq!(keep_checking, !fatal);
             assert_eq!(before, !fatal);
@@ -2230,15 +2325,22 @@ mod heartbeat_tests {
             guard.insert(client).start_heartbeat_thread();
             drop(guard);
 
-            called_rx.recv_timeout(WAIT).expect("callback dropped the client");
-            dropped_rx.recv_timeout(WAIT).expect("worker exited and released the client");
+            called_rx
+                .recv_timeout(WAIT)
+                .expect("callback dropped the client");
+            dropped_rx
+                .recv_timeout(WAIT)
+                .expect("worker exited and released the client");
             assert!(slot.lock().expect("slot").is_none());
         }
     }
 
     #[test]
     fn late_heartbeat_response_cannot_restore_a_replaced_session() {
-        for body in [signed_body("heartbeat_success"), r#"{"status":"failed","error":"revoked"}"#.to_string()] {
+        for body in [
+            signed_body("heartbeat_success"),
+            r#"{"status":"failed","error":"revoked"}"#.to_string(),
+        ] {
             for relogin in [false, true] {
                 let (reached_tx, reached_rx) = mpsc::channel();
                 let (release_tx, release_rx) = mpsc::channel();
@@ -2246,7 +2348,7 @@ mod heartbeat_tests {
                     reached: reached_tx,
                     release: release_rx,
                     status: 200,
-                    body: body.clone()
+                    body: body.clone(),
                 }]);
                 let ticker = harness.client.clone();
                 let tick = thread::spawn(move || {
@@ -2256,8 +2358,16 @@ mod heartbeat_tests {
                 reached_rx.recv_timeout(WAIT).expect("heartbeat in flight");
                 harness.client.logout();
                 if relogin {
-                    seed_session(&harness.client, "replacement.session.token", epoch_now() + 3600);
-                    harness.client.inner.stop_signal.store(false, Ordering::SeqCst);
+                    seed_session(
+                        &harness.client,
+                        "replacement.session.token",
+                        epoch_now() + 3600,
+                    );
+                    harness
+                        .client
+                        .inner
+                        .stop_signal
+                        .store(false, Ordering::SeqCst);
                 }
                 release_tx.send(()).expect("release");
                 tick.join().expect("tick thread");
@@ -2283,10 +2393,13 @@ pub fn verify_payload_signature_ed25519(
     signature_base64: &str,
     public_key_base64: &str,
 ) -> Result<bool, AuthForgeError> {
-    let public_key_bytes = decode_base64_any(public_key_base64)
-        .map_err(|err| AuthForgeError::Other(format!("public_key_base64_decode_failed: {err:?}")))?;
+    let public_key_bytes = decode_base64_any(public_key_base64).map_err(|err| {
+        AuthForgeError::Other(format!("public_key_base64_decode_failed: {err:?}"))
+    })?;
     if public_key_bytes.len() != 32 {
-        return Err(AuthForgeError::Other("invalid_public_key_length".to_string()));
+        return Err(AuthForgeError::Other(
+            "invalid_public_key_length".to_string(),
+        ));
     }
     let key_array: [u8; 32] = public_key_bytes
         .as_slice()
@@ -2326,18 +2439,18 @@ pub fn verify_payload_signature_ed25519_any(
     for key_b64 in public_keys {
         let public_key_bytes = match decode_base64_any(key_b64) {
             Ok(bytes) => bytes,
-            Err(_) => continue
+            Err(_) => continue,
         };
         if public_key_bytes.len() != 32 {
             continue;
         }
         let key_array: [u8; 32] = match public_key_bytes.as_slice().try_into() {
             Ok(arr) => arr,
-            Err(_) => continue
+            Err(_) => continue,
         };
         let verifying_key = match VerifyingKey::from_bytes(&key_array) {
             Ok(vk) => vk,
-            Err(_) => continue
+            Err(_) => continue,
         };
         if verifying_key.verify(payload_bytes, &signature).is_ok() {
             return Ok(true);
@@ -2394,7 +2507,7 @@ fn parse_signed_response(body: String) -> Result<SignedResponse, AuthForgeError>
         .map_err(|err| AuthForgeError::NetworkError(format!("invalid_json_response: {err}")))?;
     if !value.is_object() {
         return Err(AuthForgeError::NetworkError(
-            "invalid_json_response: expected a JSON object".to_string()
+            "invalid_json_response: expected a JSON object".to_string(),
         ));
     }
     serde_json::from_value::<SignedResponse>(value)
@@ -2415,7 +2528,7 @@ fn heartbeat_failure_error(response: &SignedResponse) -> AuthForgeError {
             "unexpected_response: status={}, error={}",
             response.status,
             Value::from(response.error.clone())
-        ))
+        )),
     }
 }
 
@@ -2447,7 +2560,7 @@ fn map_server_error(error: &str) -> AuthForgeError {
         "bad_request" => AuthForgeError::BadRequest,
         "malformed_request" => AuthForgeError::MalformedRequest,
         "system_error" => AuthForgeError::SystemError,
-        _ => AuthForgeError::Other(error.to_string())
+        _ => AuthForgeError::Other(error.to_string()),
     }
 }
 
@@ -2457,7 +2570,7 @@ fn map_server_error(error: &str) -> AuthForgeError {
 fn payload_echoes(payload: &SignedPayload, field: &str, sent: &str) -> bool {
     match payload.other.get(field).and_then(Value::as_str) {
         Some(echoed) => echoed == sent,
-        None => true
+        None => true,
     }
 }
 
@@ -2469,7 +2582,7 @@ fn is_success_status(status: &Value) -> bool {
             text == "ok" || text == "success" || text == "valid" || text == "true" || text == "1"
         }
         Value::Number(value) => value.as_i64() == Some(1),
-        _ => false
+        _ => false,
     }
 }
 
@@ -2483,13 +2596,14 @@ fn decode_base64_any(value: &str) -> Result<Vec<u8>, AuthForgeError> {
 fn read_license_file_input(path_or_text: &str) -> Result<String, OfflineLicenseError> {
     if path_or_text.trim().is_empty() {
         return Err(OfflineLicenseError::ReadError(
-            "license file must be a path or the armored text".to_string()
+            "license file must be a path or the armored text".to_string(),
         ));
     }
     if offline::contains_armor(path_or_text) {
         return Ok(path_or_text.to_string());
     }
-    std::fs::read_to_string(path_or_text).map_err(|err| OfflineLicenseError::ReadError(err.to_string()))
+    std::fs::read_to_string(path_or_text)
+        .map_err(|err| OfflineLicenseError::ReadError(err.to_string()))
 }
 
 // HWID v2: sha256("authforge-hwid-v2|" + app_id + "|" + machine_id), where machine_id is
@@ -2519,7 +2633,10 @@ fn normalize_machine_id(raw: &str) -> Option<String> {
     if value.len() < 8 || value.len() > 128 {
         return None;
     }
-    if !value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b) || b == b'-') {
+    if !value
+        .bytes()
+        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b) || b == b'-')
+    {
         return None;
     }
     if value.bytes().all(|b| b == b'0' || b == b'-') {
@@ -2540,9 +2657,13 @@ fn parse_ioreg_platform_uuid(output: &str) -> Option<String> {
         let after_key = search_from + pos + KEY.len();
         search_from = search_from + pos + 1;
         let rest = output[after_key..].trim_start_matches(char::is_whitespace);
-        let Some(rest) = rest.strip_prefix('=') else { continue };
+        let Some(rest) = rest.strip_prefix('=') else {
+            continue;
+        };
         let rest = rest.trim_start_matches(char::is_whitespace);
-        let Some(rest) = rest.strip_prefix('"') else { continue };
+        let Some(rest) = rest.strip_prefix('"') else {
+            continue;
+        };
         let Some(end) = rest.find('"') else { continue };
         if end == 0 {
             continue;
@@ -2560,7 +2681,10 @@ fn parse_reg_query_machine_guid(output: &str) -> Option<String> {
             .split([' ', '\t', '\r', '\n'])
             .filter(|t| !t.is_empty())
             .collect();
-        if tokens.len() >= 3 && tokens[0].eq_ignore_ascii_case("MachineGuid") && tokens[1] == "REG_SZ" {
+        if tokens.len() >= 3
+            && tokens[0].eq_ignore_ascii_case("MachineGuid")
+            && tokens[1] == "REG_SZ"
+        {
             return Some(tokens[2].to_string());
         }
     }
@@ -2574,7 +2698,10 @@ fn run_machine_id_command(mut command: std::process::Command) -> Option<String> 
     use std::io::Read;
     use std::process::Stdio;
 
-    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
     let mut child = command.spawn().ok()?;
     // Drain stdout on a thread so a large output cannot block the child on a full pipe.
     let mut stdout = child.stdout.take()?;
@@ -2628,7 +2755,9 @@ fn read_os_machine_id() -> Option<String> {
         .ok()
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| "C:\\Windows".to_string());
-    let reg_exe = std::path::PathBuf::from(system_root).join("System32").join("reg.exe");
+    let reg_exe = std::path::PathBuf::from(system_root)
+        .join("System32")
+        .join("reg.exe");
     let mut command = std::process::Command::new(reg_exe);
     command
         .args([
@@ -2669,7 +2798,8 @@ fn legacy_fingerprint() -> String {
 }
 
 fn generate_hwid(app_id: &str) -> String {
-    let machine_id = read_os_machine_id().unwrap_or_else(|| format!("legacy:{}", legacy_fingerprint()));
+    let machine_id =
+        read_os_machine_id().unwrap_or_else(|| format!("legacy:{}", legacy_fingerprint()));
     hwid_from_machine_id(app_id, &machine_id)
 }
 
@@ -2714,9 +2844,14 @@ mod hwid_tests {
         for case in cases(&v, "hwid") {
             let got = hwid_from_machine_id(
                 case["appId"].as_str().unwrap(),
-                case["machineId"].as_str().unwrap()
+                case["machineId"].as_str().unwrap(),
             );
-            assert_eq!(got, case["hwid"].as_str().unwrap(), "hwid case {}", case["name"]);
+            assert_eq!(
+                got,
+                case["hwid"].as_str().unwrap(),
+                "hwid case {}",
+                case["name"]
+            );
         }
     }
 
@@ -2751,15 +2886,22 @@ mod hwid_tests {
     fn ioreg_parser_skips_non_matching_occurrences() {
         // Regex semantics: an earlier `"IOPlatformUUID"` that is not followed by
         // `= "value"` does not stop the search.
-        let out = "\"IOPlatformUUID\" <x>\n\"IOPlatformUUID\" = \"\"\n\"IOPlatformUUID\" =\t\"ABC12345\"";
+        let out =
+            "\"IOPlatformUUID\" <x>\n\"IOPlatformUUID\" = \"\"\n\"IOPlatformUUID\" =\t\"ABC12345\"";
         assert_eq!(parse_ioreg_platform_uuid(out).as_deref(), Some("ABC12345"));
-        assert_eq!(parse_ioreg_platform_uuid("\"IOPlatformUUID\" = \"unterminated"), None);
+        assert_eq!(
+            parse_ioreg_platform_uuid("\"IOPlatformUUID\" = \"unterminated"),
+            None
+        );
     }
 
     #[test]
     fn override_is_used_verbatim_after_trim() {
         assert_eq!(resolve_hwid("app", Some("  my-hwid \n".into())), "my-hwid");
-        assert_eq!(resolve_hwid("app", Some("   ".into())), generate_hwid("app"));
+        assert_eq!(
+            resolve_hwid("app", Some("   ".into())),
+            generate_hwid("app")
+        );
     }
 
     #[test]
@@ -2777,7 +2919,8 @@ mod hwid_tests {
             .args(["-rd1", "-c", "IOPlatformExpertDevice"])
             .output()
             .expect("run ioreg");
-        let raw = parse_ioreg_platform_uuid(&String::from_utf8_lossy(&output.stdout)).expect("IOPlatformUUID");
+        let raw = parse_ioreg_platform_uuid(&String::from_utf8_lossy(&output.stdout))
+            .expect("IOPlatformUUID");
         let machine_id = normalize_machine_id(&raw).expect("valid IOPlatformUUID");
         let expected = hwid_from_machine_id("live-test-app", &machine_id);
 

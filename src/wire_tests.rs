@@ -25,7 +25,7 @@ struct Request {
     path: String,
     /// Header names lowercased, values trimmed.
     headers: Vec<(String, String)>,
-    body: Value
+    body: Value,
 }
 
 impl Request {
@@ -42,13 +42,13 @@ enum Reply {
     /// A success response: this payload plus the request's nonce, signed the
     /// way the server signs it.
     Signed(Value),
-    Raw(u16, String)
+    Raw(u16, String),
 }
 
 /// Answers every request with what `respond` returns and records them.
 struct SigningServer {
     url: String,
-    requests: Arc<Mutex<Vec<Request>>>
+    requests: Arc<Mutex<Vec<Request>>>,
 }
 
 impl SigningServer {
@@ -73,18 +73,22 @@ impl SigningServer {
                     .to_string();
                 let headers = lines
                     .filter_map(|line| line.split_once(':'))
-                    .map(|(name, value)| (name.trim().to_ascii_lowercase(), value.trim().to_string()))
+                    .map(|(name, value)| {
+                        (name.trim().to_ascii_lowercase(), value.trim().to_string())
+                    })
                     .collect();
                 let request = Request {
                     path,
                     headers,
-                    body: serde_json::from_str(body_text).unwrap_or(Value::Null)
+                    body: serde_json::from_str(body_text).unwrap_or(Value::Null),
                 };
                 match respond(&request) {
-                    Reply::Signed(payload) => {
-                        write_response(&mut stream, 200, &signed_body(payload, &request.body["nonce"]))
-                    }
-                    Reply::Raw(status, body) => write_response(&mut stream, status, &body)
+                    Reply::Signed(payload) => write_response(
+                        &mut stream,
+                        200,
+                        &signed_body(payload, &request.body["nonce"]),
+                    ),
+                    Reply::Raw(status, body) => write_response(&mut stream, status, &body),
                 }
                 recorded.lock().expect("requests").push(request);
             }
@@ -154,11 +158,20 @@ fn client_for(url: &str, configure: impl FnOnce(&mut AuthForgeConfig)) -> AuthFo
 }
 
 fn session_token(client: &AuthForgeClient) -> Option<String> {
-    client.inner.state.lock().expect("state").session_token.clone()
+    client
+        .inner
+        .state
+        .lock()
+        .expect("state")
+        .session_token
+        .clone()
 }
 
 fn remove_field(payload: &mut Value, field: &str) {
-    payload.as_object_mut().expect("payload object").remove(field);
+    payload
+        .as_object_mut()
+        .expect("payload object")
+        .remove(field);
 }
 
 #[test]
@@ -172,7 +185,9 @@ fn nonces_are_random_and_keep_their_format() {
         let nonce = random_nonce().expect("nonce");
         assert_eq!(nonce.len(), 32, "{nonce}");
         assert!(
-            nonce.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+            nonce
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
             "{nonce}"
         );
         assert!(seen.insert(nonce), "nonce repeated");
@@ -207,9 +222,15 @@ fn response_for_this_device_and_license_is_accepted() {
 fn assert_rejected(name: &str, tamper: impl Fn(&mut Value) + Send + 'static) {
     let server = validate_server(tamper);
     let client = client_for(&server.url, |_| {});
-    for result in [client.validate_license(LICENSE_KEY), client.login(LICENSE_KEY)] {
+    for result in [
+        client.validate_license(LICENSE_KEY),
+        client.login(LICENSE_KEY),
+    ] {
         let err = result.expect_err(name);
-        assert!(matches!(err, AuthForgeError::SignatureMismatch), "{name}: {err:?}");
+        assert!(
+            matches!(err, AuthForgeError::SignatureMismatch),
+            "{name}: {err:?}"
+        );
         assert_eq!(err.code(), "signature_mismatch", "{name}");
         assert!(err.is_fatal(), "{name}");
     }
@@ -217,7 +238,12 @@ fn assert_rejected(name: &str, tamper: impl Fn(&mut Value) + Send + 'static) {
     assert!(client.get_session_data().is_none(), "{name}");
     assert_eq!(session_token(&client), None, "{name}");
     assert!(
-        client.inner.heartbeat_handle.lock().expect("handle").is_none(),
+        client
+            .inner
+            .heartbeat_handle
+            .lock()
+            .expect("handle")
+            .is_none(),
         "{name}: background checks started"
     );
     // A rejected response is final: one request per call, no retry.
@@ -234,7 +260,12 @@ fn response_for_another_device_is_rejected() {
 
 #[test]
 fn response_for_another_license_is_rejected() {
-    for key in ["AF-ANOTHER-KEY", "af-wire-test-key", " AF-WIRE-TEST-KEY", ""] {
+    for key in [
+        "AF-ANOTHER-KEY",
+        "af-wire-test-key",
+        " AF-WIRE-TEST-KEY",
+        "",
+    ] {
         assert_rejected(key, move |payload| payload["licenseKey"] = key.into());
     }
 }
@@ -264,7 +295,7 @@ fn response_without_binding_fields_is_accepted() {
         ("fields that are not strings", |payload| {
             payload["hwid"] = Value::Null;
             payload["licenseKey"] = 7.into();
-        })
+        }),
     ];
     for (name, tamper) in cases {
         let server = validate_server(tamper);
@@ -289,18 +320,24 @@ fn variables_survive_an_online_check_in() {
             payload["licenseVariables"] = serde_json::json!({ "region": "us-east-1" });
             Reply::Signed(payload)
         }
-        _ => Reply::Signed(heartbeat_payload())
+        _ => Reply::Signed(heartbeat_payload()),
     });
     let client = client_for(&server.url, |config| config.online_heartbeat = true);
-    let app_variables: HashMap<String, Value> =
-        HashMap::from([("tier".to_string(), "pro".into()), ("maxSeats".to_string(), 5.into())]);
-    let license_variables: HashMap<String, Value> = HashMap::from([("region".to_string(), "us-east-1".into())]);
+    let app_variables: HashMap<String, Value> = HashMap::from([
+        ("tier".to_string(), "pro".into()),
+        ("maxSeats".to_string(), 5.into()),
+    ]);
+    let license_variables: HashMap<String, Value> =
+        HashMap::from([("region".to_string(), "us-east-1".into())]);
 
     let result = client.login(LICENSE_KEY).expect("login");
     assert_eq!(result.app_variables.as_ref(), Some(&app_variables));
     assert_eq!(result.license_variables.as_ref(), Some(&license_variables));
     assert_eq!(client.get_app_variables().as_ref(), Some(&app_variables));
-    assert_eq!(client.get_license_variables().as_ref(), Some(&license_variables));
+    assert_eq!(
+        client.get_license_variables().as_ref(),
+        Some(&license_variables)
+    );
 
     for check_in in 1..=2 {
         assert!(client.heartbeat_tick(), "check-in {check_in}");
@@ -328,7 +365,10 @@ fn variables_survive_an_online_check_in() {
         .into_iter()
         .map(|request| request.path)
         .collect();
-    assert_eq!(paths, ["/auth/validate", "/auth/heartbeat", "/auth/heartbeat"]);
+    assert_eq!(
+        paths,
+        ["/auth/validate", "/auth/heartbeat", "/auth/heartbeat"]
+    );
 }
 
 #[test]
@@ -339,8 +379,8 @@ fn every_request_identifies_the_sdk() {
         "/auth/selfban" => Reply::Raw(200, r#"{"status":"ok"}"#.to_string()),
         _ => Reply::Raw(
             403,
-            r#"{"status":"failed","error":"offline_activation_disabled"}"#.to_string()
-        )
+            r#"{"status":"failed","error":"offline_activation_disabled"}"#.to_string(),
+        ),
     });
     let client = client_for(&server.url, |config| config.online_heartbeat = true);
 
@@ -360,7 +400,10 @@ fn every_request_identifies_the_sdk() {
     assert_eq!(err.code(), "offline_activation_disabled");
 
     let requests = server.take_requests();
-    let paths: Vec<&str> = requests.iter().map(|request| request.path.as_str()).collect();
+    let paths: Vec<&str> = requests
+        .iter()
+        .map(|request| request.path.as_str())
+        .collect();
     assert_eq!(
         paths,
         [
@@ -388,12 +431,19 @@ fn retried_requests_identify_the_sdk_too() {
     fn no_sleep(_: Duration) {}
 
     let server = SigningServer::start(|_| {
-        Reply::Raw(429, r#"{"status":"failed","error":"rate_limited"}"#.to_string())
+        Reply::Raw(
+            429,
+            r#"{"status":"failed","error":"rate_limited"}"#.to_string(),
+        )
     });
     let mut client = client_for(&server.url, |_| {});
-    Arc::get_mut(&mut client.inner).expect("unique client").sleep = no_sleep;
+    Arc::get_mut(&mut client.inner)
+        .expect("unique client")
+        .sleep = no_sleep;
 
-    let err = client.validate_license(LICENSE_KEY).expect_err("rate limited");
+    let err = client
+        .validate_license(LICENSE_KEY)
+        .expect_err("rate limited");
     assert_eq!(err.code(), "rate_limited");
     let requests = server.take_requests();
     assert_eq!(requests.len(), 3);

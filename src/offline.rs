@@ -72,7 +72,7 @@ pub enum OfflineLicenseError {
     /// File is HWID-bound and the local HWID is not in the list.
     HwidMismatch,
     /// The path could not be read (only from the client `*_from_file` helpers).
-    ReadError(String)
+    ReadError(String),
 }
 
 impl OfflineLicenseError {
@@ -86,7 +86,7 @@ impl OfflineLicenseError {
             OfflineLicenseError::WrongApp => "wrong_app",
             OfflineLicenseError::Expired => "expired",
             OfflineLicenseError::HwidMismatch => "hwid_mismatch",
-            OfflineLicenseError::ReadError(_) => "read_error"
+            OfflineLicenseError::ReadError(_) => "read_error",
         }
     }
 }
@@ -95,7 +95,7 @@ impl fmt::Display for OfflineLicenseError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             OfflineLicenseError::ReadError(detail) => write!(f, "read_error: {detail}"),
-            other => f.write_str(other.code())
+            other => f.write_str(other.code()),
         }
     }
 }
@@ -108,7 +108,7 @@ pub enum OfflineHwidPolicy {
     /// Verifies only when the local HWID is one of these.
     Bound(Vec<String>),
     /// Verifies on any machine.
-    Any
+    Any,
 }
 
 /// Verified content of a `.authforge` file.
@@ -133,7 +133,7 @@ pub struct OfflineLicense {
     pub payload: Value,
     /// Canonical signed string and its signature.
     pub payload_base64: String,
-    pub signature_base64: String
+    pub signature_base64: String,
 }
 
 /// Raw armor split into parts.
@@ -142,7 +142,7 @@ pub struct ParsedLicenseFile {
     pub headers: HashMap<String, String>,
     /// Exactly the string the signature covers.
     pub payload_base64: String,
-    pub signature_base64: String
+    pub signature_base64: String,
 }
 
 fn is_base64_text(value: &str) -> bool {
@@ -151,7 +151,9 @@ fn is_base64_text(value: &str) -> bool {
     }
     let bytes = value.as_bytes();
     let mut idx = 0;
-    while idx < bytes.len() && (bytes[idx].is_ascii_alphanumeric() || bytes[idx] == b'+' || bytes[idx] == b'/') {
+    while idx < bytes.len()
+        && (bytes[idx].is_ascii_alphanumeric() || bytes[idx] == b'+' || bytes[idx] == b'/')
+    {
         idx += 1;
     }
     if idx == 0 {
@@ -178,7 +180,8 @@ pub fn parse_license_file(text: &str) -> Result<ParsedLicenseFile, OfflineLicens
     let begin_idx = find(BEGIN_LICENSE, 0).ok_or(OfflineLicenseError::BadArmor)?;
     let end_idx = find(END_LICENSE, begin_idx + 1).ok_or(OfflineLicenseError::BadArmor)?;
     let sig_begin_idx = find(BEGIN_SIGNATURE, end_idx + 1).ok_or(OfflineLicenseError::BadArmor)?;
-    let sig_end_idx = find(END_SIGNATURE, sig_begin_idx + 1).ok_or(OfflineLicenseError::BadArmor)?;
+    let sig_end_idx =
+        find(END_SIGNATURE, sig_begin_idx + 1).ok_or(OfflineLicenseError::BadArmor)?;
 
     let block = &lines[begin_idx + 1..end_idx];
     let blank_idx = block
@@ -193,7 +196,10 @@ pub fn parse_license_file(text: &str) -> Result<ParsedLicenseFile, OfflineLicens
         if colon == 0 {
             return Err(OfflineLicenseError::BadArmor);
         }
-        headers.insert(line[..colon].trim().to_string(), line[colon + 1..].trim().to_string());
+        headers.insert(
+            line[..colon].trim().to_string(),
+            line[colon + 1..].trim().to_string(),
+        );
     }
 
     let strip_ws = |parts: &[&str]| -> String {
@@ -211,7 +217,7 @@ pub fn parse_license_file(text: &str) -> Result<ParsedLicenseFile, OfflineLicens
     Ok(ParsedLicenseFile {
         headers,
         payload_base64,
-        signature_base64
+        signature_base64,
     })
 }
 
@@ -219,7 +225,7 @@ pub fn parse_license_file(text: &str) -> Result<ParsedLicenseFile, OfflineLicens
 #[serde(rename_all = "camelCase")]
 struct RawHwidPolicy {
     mode: String,
-    hwids: Option<Vec<String>>
+    hwids: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -239,12 +245,12 @@ struct RawPayload {
     #[serde(default, deserialize_with = "deserialize_double_option")]
     license_expires_at: Option<Option<String>>,
     license_variables: Option<HashMap<String, Value>>,
-    app_variables: Option<HashMap<String, Value>>
+    app_variables: Option<HashMap<String, Value>>,
 }
 
 fn deserialize_double_option<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
 where
-    D: serde::Deserializer<'de>
+    D: serde::Deserializer<'de>,
 {
     Option::<String>::deserialize(deserializer).map(Some)
 }
@@ -260,13 +266,13 @@ pub struct VerifyLicenseFileOptions {
     /// Local machine id; required for HWID-bound files.
     pub hwid: Option<String>,
     /// Clock override in epoch milliseconds (tests). `None` = now.
-    pub now_epoch_ms: Option<i64>
+    pub now_epoch_ms: Option<i64>,
 }
 
 fn non_empty(value: Option<String>) -> Result<String, OfflineLicenseError> {
     match value {
         Some(v) if !v.is_empty() => Ok(v),
-        _ => Err(OfflineLicenseError::MalformedPayload)
+        _ => Err(OfflineLicenseError::MalformedPayload),
     }
 }
 
@@ -275,7 +281,7 @@ fn non_empty(value: Option<String>) -> Result<String, OfflineLicenseError> {
 /// the parser.
 pub fn verify_license_file(
     file: &str,
-    opts: &VerifyLicenseFileOptions
+    opts: &VerifyLicenseFileOptions,
 ) -> Result<OfflineLicense, OfflineLicenseError> {
     let parsed = parse_license_file(file)?;
 
@@ -287,8 +293,12 @@ pub fn verify_license_file(
         .filter(|k| !k.is_empty())
         .map(ToOwned::to_owned)
         .collect();
-    let verified = verify_payload_signature_ed25519_any(&parsed.payload_base64, &parsed.signature_base64, &keys)
-        .unwrap_or(false);
+    let verified = verify_payload_signature_ed25519_any(
+        &parsed.payload_base64,
+        &parsed.signature_base64,
+        &keys,
+    )
+    .unwrap_or(false);
     if !verified {
         return Err(OfflineLicenseError::BadSignature);
     }
@@ -296,16 +306,18 @@ pub fn verify_license_file(
     let decoded = STANDARD
         .decode(&parsed.payload_base64)
         .map_err(|_| OfflineLicenseError::MalformedPayload)?;
-    let payload: Value = serde_json::from_slice(&decoded).map_err(|_| OfflineLicenseError::MalformedPayload)?;
+    let payload: Value =
+        serde_json::from_slice(&decoded).map_err(|_| OfflineLicenseError::MalformedPayload)?;
     if !payload.is_object() {
         return Err(OfflineLicenseError::MalformedPayload);
     }
     match payload.get("v").and_then(Value::as_u64) {
         Some(v) if v == OFFLINE_LICENSE_FILE_VERSION => {}
-        _ => return Err(OfflineLicenseError::UnsupportedVersion)
+        _ => return Err(OfflineLicenseError::UnsupportedVersion),
     }
 
-    let raw: RawPayload = serde_json::from_value(payload.clone()).map_err(|_| OfflineLicenseError::MalformedPayload)?;
+    let raw: RawPayload = serde_json::from_value(payload.clone())
+        .map_err(|_| OfflineLicenseError::MalformedPayload)?;
     if raw.typ.as_deref() != Some("authforge-license") {
         return Err(OfflineLicenseError::MalformedPayload);
     }
@@ -318,7 +330,7 @@ pub fn verify_license_file(
         None => return Err(OfflineLicenseError::MalformedPayload),
         Some(None) => None,
         Some(Some(value)) if !value.is_empty() => Some(value),
-        Some(Some(_)) => return Err(OfflineLicenseError::MalformedPayload)
+        Some(Some(_)) => return Err(OfflineLicenseError::MalformedPayload),
     };
     let hwid_policy = match raw.hwid {
         Some(RawHwidPolicy { mode, hwids }) if mode == "bound" => {
@@ -329,7 +341,7 @@ pub fn verify_license_file(
             OfflineHwidPolicy::Bound(list)
         }
         Some(RawHwidPolicy { mode, .. }) if mode == "any" => OfflineHwidPolicy::Any,
-        _ => return Err(OfflineLicenseError::MalformedPayload)
+        _ => return Err(OfflineLicenseError::MalformedPayload),
     };
 
     if app_id != opts.app_id.trim() {
@@ -340,7 +352,7 @@ pub fn verify_license_file(
     if let Some(exp) = &expires_at {
         match parse_iso8601_ms(exp) {
             Some(exp_ms) if exp_ms > now_ms => {}
-            _ => return Err(OfflineLicenseError::Expired)
+            _ => return Err(OfflineLicenseError::Expired),
         }
     }
 
@@ -365,7 +377,7 @@ pub fn verify_license_file(
         app_variables: raw.app_variables,
         payload,
         payload_base64: parsed.payload_base64,
-        signature_base64: parsed.signature_base64
+        signature_base64: parsed.signature_base64,
     })
 }
 
@@ -405,7 +417,7 @@ pub(crate) fn write_file_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     ));
     let temp_path = match dir {
         Some(dir) => dir.join(&temp_name),
-        None => temp_name.into()
+        None => temp_name.into(),
     };
 
     let result = fs::OpenOptions::new()
@@ -428,7 +440,13 @@ pub(crate) fn write_file_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
 pub fn parse_iso8601_ms(value: &str) -> Option<i64> {
     let s = value.trim();
     let bytes = s.as_bytes();
-    if bytes.len() < 19 || bytes[4] != b'-' || bytes[7] != b'-' || (bytes[10] != b'T' && bytes[10] != b' ') || bytes[13] != b':' || bytes[16] != b':' {
+    if bytes.len() < 19
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || (bytes[10] != b'T' && bytes[10] != b' ')
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
         return None;
     }
     let num = |from: usize, to: usize| -> Option<i64> { s.get(from..to)?.parse::<i64>().ok() };
@@ -438,7 +456,12 @@ pub fn parse_iso8601_ms(value: &str) -> Option<i64> {
     let hour = num(11, 13)?;
     let minute = num(14, 16)?;
     let second = num(17, 19)?;
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 60 {
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 60
+    {
         return None;
     }
 
@@ -450,7 +473,11 @@ pub fn parse_iso8601_ms(value: &str) -> Option<i64> {
             return None;
         }
         let digits = after_dot.get(..digits_len)?;
-        let scaled: String = digits.chars().chain(std::iter::repeat('0')).take(3).collect();
+        let scaled: String = digits
+            .chars()
+            .chain(std::iter::repeat('0'))
+            .take(3)
+            .collect();
         millis = scaled.parse::<i64>().ok()?;
         rest = after_dot.get(digits_len..)?;
     }
@@ -461,15 +488,21 @@ pub fn parse_iso8601_ms(value: &str) -> Option<i64> {
         let sign = match rest.as_bytes()[0] {
             b'+' => 1,
             b'-' => -1,
-            _ => return None
+            _ => return None,
         };
         // `get` instead of indexing: the offset text is caller input, and a
         // byte index inside a multi-byte character would panic.
         let body = rest.get(1..)?;
         let (oh, om) = if body.len() == 5 && body.as_bytes()[2] == b':' {
-            (body.get(..2)?.parse::<i64>().ok()?, body.get(3..)?.parse::<i64>().ok()?)
+            (
+                body.get(..2)?.parse::<i64>().ok()?,
+                body.get(3..)?.parse::<i64>().ok()?,
+            )
         } else if body.len() == 4 {
-            (body.get(..2)?.parse::<i64>().ok()?, body.get(2..)?.parse::<i64>().ok()?)
+            (
+                body.get(..2)?.parse::<i64>().ok()?,
+                body.get(2..)?.parse::<i64>().ok()?,
+            )
         } else if body.len() == 2 {
             (body.parse::<i64>().ok()?, 0)
         } else {
@@ -523,7 +556,7 @@ pub struct ActivationRequestOptions {
     pub sdk: Option<String>,
     pub omit_sdk: bool,
     pub license_key: Option<String>,
-    pub created_at: Option<String>
+    pub created_at: Option<String>,
 }
 
 /// The longest prefix of `value` that fits in `max` bytes without splitting
@@ -551,7 +584,7 @@ fn json_escape_request(value: &str) -> String {
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
             c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c)
+            c => out.push(c),
         }
     }
     out.push('"');
@@ -574,7 +607,7 @@ fn detect_os_label() -> String {
         "windows" => format!("Windows {}", std::env::consts::ARCH),
         "macos" => format!("macOS {}", std::env::consts::ARCH),
         "linux" => format!("Linux {}", std::env::consts::ARCH),
-        other => other.to_string()
+        other => other.to_string(),
     };
     clip_request_field(&label, MAX_REQUEST_OS).to_string()
 }
@@ -586,14 +619,17 @@ fn canonical_activation_request_json(
     machine_name: Option<&str>,
     os: Option<&str>,
     sdk: Option<&str>,
-    license_key: Option<&str>
+    license_key: Option<&str>,
 ) -> String {
     let mut parts = vec![
         format!("\"v\":{ACTIVATION_REQUEST_VERSION}"),
         format!("\"typ\":{}", json_escape_request(ACTIVATION_REQUEST_TYP)),
         format!("\"appId\":{}", json_escape_request(app_id)),
-        format!("\"hwid\":{}", json_escape_request(clip_request_field(hwid, MAX_REQUEST_HWID))),
-        format!("\"createdAt\":{}", json_escape_request(created_at))
+        format!(
+            "\"hwid\":{}",
+            json_escape_request(clip_request_field(hwid, MAX_REQUEST_HWID))
+        ),
+        format!("\"createdAt\":{}", json_escape_request(created_at)),
     ];
     if let Some(name) = machine_name.filter(|s| !s.is_empty()) {
         parts.push(format!(
@@ -623,7 +659,9 @@ fn canonical_activation_request_json(
 }
 
 fn utc_iso_ms_now() -> String {
-    let dur = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+    let dur = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
     civil_iso(dur.as_secs(), dur.subsec_millis())
 }
 
@@ -659,9 +697,17 @@ pub fn format_activation_request(
     machine_name: Option<&str>,
     os: Option<&str>,
     sdk: Option<&str>,
-    license_key: Option<&str>
+    license_key: Option<&str>,
 ) -> String {
-    let json = canonical_activation_request_json(app_id, hwid, created_at, machine_name, os, sdk, license_key);
+    let json = canonical_activation_request_json(
+        app_id,
+        hwid,
+        created_at,
+        machine_name,
+        os,
+        sdk,
+        license_key,
+    );
     let payload_b64 = STANDARD.encode(json.as_bytes());
     let checksum = format!("{:x}", Sha256::digest(payload_b64.as_bytes()));
     let checksum16 = &checksum[..16];
@@ -674,7 +720,7 @@ pub fn format_activation_request(
         "",
         &wrap_armor_64(&payload_b64),
         END_ACTIVATION_REQUEST,
-        ""
+        "",
     ]
     .join("\n")
 }
@@ -700,8 +746,14 @@ mod tests {
         assert_eq!(parse_iso8601_ms("1970-01-01T00:00:00Z"), Some(0));
         assert_eq!(parse_iso8601_ms("1970-01-01T00:00:00.250Z"), Some(250));
         assert_eq!(parse_iso8601_ms("1970-01-01T01:00:00+01:00"), Some(0));
-        assert_eq!(parse_iso8601_ms("2027-01-01T00:00:00.000Z"), Some(1_798_761_600_000));
-        assert_eq!(parse_iso8601_ms("2026-09-11T12:00:00.000Z"), Some(1_789_128_000_000));
+        assert_eq!(
+            parse_iso8601_ms("2027-01-01T00:00:00.000Z"),
+            Some(1_798_761_600_000)
+        );
+        assert_eq!(
+            parse_iso8601_ms("2026-09-11T12:00:00.000Z"),
+            Some(1_789_128_000_000)
+        );
         assert_eq!(parse_iso8601_ms("not a date"), None);
         assert_eq!(parse_iso8601_ms("2026-13-01T00:00:00Z"), None);
     }
@@ -719,7 +771,7 @@ mod tests {
             "2026-01-01T00:00:00.é",
             "2026-01-01T00:00:00.1é",
             "é026-01-01T00:00:00Z",
-            "2026-01-01T00:00:00Zé"
+            "2026-01-01T00:00:00Zé",
         ] {
             assert_eq!(parse_iso8601_ms(value), None, "{value}");
         }
@@ -760,7 +812,7 @@ mod tests {
             Some(&long),
             Some(&long),
             Some(&long),
-            Some(&long)
+            Some(&long),
         );
         let payload = activation_request_payload(&text);
         for (field, max) in [
@@ -768,18 +820,31 @@ mod tests {
             ("machineName", MAX_REQUEST_MACHINE_NAME),
             ("os", MAX_REQUEST_OS),
             ("sdk", MAX_REQUEST_SDK),
-            ("licenseKey", MAX_REQUEST_LICENSE_KEY)
+            ("licenseKey", MAX_REQUEST_LICENSE_KEY),
         ] {
-            let value = payload[field].as_str().unwrap_or_else(|| panic!("{field} missing"));
+            let value = payload[field]
+                .as_str()
+                .unwrap_or_else(|| panic!("{field} missing"));
             assert_eq!(value.len(), max - 1, "{field}");
             assert!(long.starts_with(value), "{field}");
         }
 
         // ASCII input is still cut at exactly the limit.
         let ascii = "k".repeat(MAX_REQUEST_LICENSE_KEY + 17);
-        let text = format_activation_request("app", "hwid", "2026-01-01T00:00:00.000Z", None, None, None, Some(&ascii));
+        let text = format_activation_request(
+            "app",
+            "hwid",
+            "2026-01-01T00:00:00.000Z",
+            None,
+            None,
+            None,
+            Some(&ascii),
+        );
         let payload = activation_request_payload(&text);
-        assert_eq!(payload["licenseKey"].as_str().map(str::len), Some(MAX_REQUEST_LICENSE_KEY));
+        assert_eq!(
+            payload["licenseKey"].as_str().map(str::len),
+            Some(MAX_REQUEST_LICENSE_KEY)
+        );
     }
 
     #[test]

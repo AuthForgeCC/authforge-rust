@@ -6,8 +6,9 @@ use std::thread;
 use std::time::Duration;
 
 use authforge::{
-    format_activation_request, parse_iso8601_ms, parse_license_file, verify_license_file, AuthForgeClient, AuthForgeConfig,
-    ActivationRequestOptions, AuthForgeError, OfflineHwidPolicy, OfflineLicenseError, SessionKind, VerifyLicenseFileOptions
+    format_activation_request, parse_iso8601_ms, parse_license_file, verify_license_file,
+    ActivationRequestOptions, AuthForgeClient, AuthForgeConfig, AuthForgeError, OfflineHwidPolicy,
+    OfflineLicenseError, SessionKind, VerifyLicenseFileOptions,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -16,13 +17,13 @@ use serde_json::Value;
 struct OfflineVectors {
     version: u64,
     keys: OfflineKeys,
-    cases: Vec<OfflineCase>
+    cases: Vec<OfflineCase>,
 }
 
 #[derive(Deserialize)]
 struct OfflineKeys {
     #[serde(rename = "wrongPublicKey")]
-    wrong_public_key: String
+    wrong_public_key: String,
 }
 
 #[derive(Deserialize, Clone)]
@@ -40,12 +41,13 @@ struct OfflineCase {
     payload_base64: Option<String>,
     #[serde(rename = "signatureBase64")]
     signature_base64: Option<String>,
-    payload: Option<Value>
+    payload: Option<Value>,
 }
 
 fn load_vectors() -> OfflineVectors {
     let vectors: OfflineVectors =
-        serde_json::from_str(include_str!("../offline_license_vectors.json")).expect("valid offline vector json");
+        serde_json::from_str(include_str!("../offline_license_vectors.json"))
+            .expect("valid offline vector json");
     assert_eq!(vectors.version, 1);
     assert!(vectors.cases.len() >= 15);
     vectors
@@ -65,7 +67,7 @@ fn opts_for(c: &OfflineCase) -> VerifyLicenseFileOptions {
         app_id: c.app_id.clone(),
         public_keys: vec![c.public_key.clone()],
         hwid: Some(c.hwid.clone()),
-        now_epoch_ms: Some(parse_iso8601_ms(&c.now).expect("vector now parses"))
+        now_epoch_ms: Some(parse_iso8601_ms(&c.now).expect("vector now parses")),
     }
 }
 
@@ -76,7 +78,7 @@ fn every_vector_case_matches_expected_result() {
         let result = verify_license_file(&c.file, &opts_for(c));
         let got = match &result {
             Ok(_) => "ok".to_string(),
-            Err(err) => err.code().to_string()
+            Err(err) => err.code().to_string(),
         };
         assert_eq!(got, c.expect, "case {}", c.name);
         if let (Ok(lic), Some(payload)) = (&result, &c.payload) {
@@ -93,10 +95,16 @@ fn parse_recovers_canonical_signed_string() {
     let good = case(&vectors, "good_bound");
     let parsed = parse_license_file(&good.file).expect("parses");
     assert_eq!(Some(&parsed.payload_base64), good.payload_base64.as_ref());
-    assert_eq!(Some(&parsed.signature_base64), good.signature_base64.as_ref());
+    assert_eq!(
+        Some(&parsed.signature_base64),
+        good.signature_base64.as_ref()
+    );
     assert_eq!(parsed.headers.get("Version").map(String::as_str), Some("1"));
     assert_eq!(parsed.headers.get("App-Id"), Some(&good.app_id));
-    assert_eq!(parse_license_file("nope"), Err(OfflineLicenseError::BadArmor));
+    assert_eq!(
+        parse_license_file("nope"),
+        Err(OfflineLicenseError::BadArmor)
+    );
 }
 
 #[test]
@@ -117,10 +125,16 @@ fn good_file_exposes_entitlements() {
     assert_eq!(vars.get("tier"), Some(&Value::String("pro".to_string())));
     assert_eq!(vars.get("seats"), Some(&Value::from(3)));
     let app_vars = lic.app_variables.expect("app variables");
-    assert_eq!(app_vars.get("theme"), Some(&Value::String("dark".to_string())));
+    assert_eq!(
+        app_vars.get("theme"),
+        Some(&Value::String("dark".to_string()))
+    );
 }
 
-fn make_client(good: &OfflineCase, mutate: impl FnOnce(&mut AuthForgeConfig)) -> (AuthForgeClient, Arc<Mutex<Vec<String>>>) {
+fn make_client(
+    good: &OfflineCase,
+    mutate: impl FnOnce(&mut AuthForgeConfig),
+) -> (AuthForgeClient, Arc<Mutex<Vec<String>>>) {
     let failures = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::clone(&failures);
     let mut cfg = AuthForgeConfig {
@@ -151,15 +165,23 @@ fn login_from_file_is_offline_and_starts_no_heartbeat() {
     assert!(client.is_authenticated());
     assert_eq!(client.get_session_kind(), Some(SessionKind::Offline));
     assert_eq!(lic.jti, "00000000-0000-4000-8000-000000000003");
-    let offline = client.get_offline_license().expect("offline license present");
+    let offline = client
+        .get_offline_license()
+        .expect("offline license present");
     assert_eq!(offline.jti, lic.jti);
     assert_eq!(offline.expires_at, None);
     let vars = client.get_license_variables().expect("license variables");
     assert_eq!(vars.get("tier"), Some(&Value::String("pro".to_string())));
     let app_vars = client.get_app_variables().expect("app variables");
-    assert_eq!(app_vars.get("theme"), Some(&Value::String("dark".to_string())));
+    assert_eq!(
+        app_vars.get("theme"),
+        Some(&Value::String("dark".to_string()))
+    );
     let session = client.get_session_data().expect("session data");
-    assert_eq!(session.get("licenseKey"), Some(&Value::String("TEST-KEY0-0000-0000".to_string())));
+    assert_eq!(
+        session.get("licenseKey"),
+        Some(&Value::String("TEST-KEY0-0000-0000".to_string()))
+    );
     assert!(failures.lock().unwrap().is_empty());
 
     client.logout();
@@ -188,7 +210,7 @@ fn capture_server() -> (String, mpsc::Receiver<String>) {
         loop {
             let n = match stream.read(&mut chunk) {
                 Ok(0) | Err(_) => break,
-                Ok(n) => n
+                Ok(n) => n,
             };
             raw.extend_from_slice(&chunk[..n]);
             let text = String::from_utf8_lossy(&raw);
@@ -234,7 +256,7 @@ fn offline_self_ban_is_local_error_and_never_posts() {
     for revoke in [true, false] {
         match client.self_ban(None, None, revoke, false, false) {
             Err(AuthForgeError::Other(code)) => assert_eq!(code, "offline_session"),
-            other => panic!("expected Other(offline_session), got {other:?}")
+            other => panic!("expected Other(offline_session), got {other:?}"),
         }
     }
     // Nothing reached the server; the capture channel stays empty.
@@ -247,12 +269,25 @@ fn offline_self_ban_is_local_error_and_never_posts() {
     client
         .self_ban(Some("OTHER-KEY0-0000-0000"), None, true, true, true)
         .expect("explicit-license self-ban");
-    let body: Value = serde_json::from_str(&body_rx.recv_timeout(Duration::from_secs(2)).expect("one request"))
-        .expect("json body");
-    assert_eq!(body["licenseKey"], Value::String("OTHER-KEY0-0000-0000".to_string()));
+    let body: Value = serde_json::from_str(
+        &body_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("one request"),
+    )
+    .expect("json body");
+    assert_eq!(
+        body["licenseKey"],
+        Value::String("OTHER-KEY0-0000-0000".to_string())
+    );
     assert_eq!(body["revokeLicense"], Value::Bool(false));
-    assert!(body.get("sessionToken").is_none(), "pre-session self-ban must not carry a session token");
-    assert!(body["nonce"].as_str().map(|n| !n.is_empty()).unwrap_or(false));
+    assert!(
+        body.get("sessionToken").is_none(),
+        "pre-session self-ban must not carry a session token"
+    );
+    assert!(body["nonce"]
+        .as_str()
+        .map(|n| !n.is_empty())
+        .unwrap_or(false));
 }
 
 #[test]
@@ -278,15 +313,58 @@ fn login_from_file_rejects_with_typed_errors() {
     let good = case(&vectors, "good_lifetime");
     let wrong_key = vectors.keys.wrong_public_key.clone();
 
-    type RejectCase<'a> = (&'a str, Box<dyn FnOnce(&mut AuthForgeConfig)>, String, OfflineLicenseError);
+    type RejectCase<'a> = (
+        &'a str,
+        Box<dyn FnOnce(&mut AuthForgeConfig)>,
+        String,
+        OfflineLicenseError,
+    );
     let cases: Vec<RejectCase> = vec![
-        ("tampered", Box::new(|_| {}), case(&vectors, "bad_signature_tampered_body").file, OfflineLicenseError::BadSignature),
-        ("wrong key", Box::new(move |c| c.public_key = wrong_key), good.file.clone(), OfflineLicenseError::BadSignature),
-        ("expired", Box::new(|_| {}), case(&vectors, "expired").file, OfflineLicenseError::Expired),
-        ("hwid mismatch", Box::new(|c| c.hwid_override = Some("otherhwid".to_string())), good.file.clone(), OfflineLicenseError::HwidMismatch),
-        ("wrong app", Box::new(|c| c.app_id = "other-app".to_string()), good.file.clone(), OfflineLicenseError::WrongApp),
-        ("unsupported version", Box::new(|_| {}), case(&vectors, "unsupported_version").file, OfflineLicenseError::UnsupportedVersion),
-        ("bad armor", Box::new(|_| {}), format!("{}\n-----BEGIN AUTHFORGE LICENSE-----", case(&vectors, "bad_armor_garbage").file), OfflineLicenseError::BadArmor)
+        (
+            "tampered",
+            Box::new(|_| {}),
+            case(&vectors, "bad_signature_tampered_body").file,
+            OfflineLicenseError::BadSignature,
+        ),
+        (
+            "wrong key",
+            Box::new(move |c| c.public_key = wrong_key),
+            good.file.clone(),
+            OfflineLicenseError::BadSignature,
+        ),
+        (
+            "expired",
+            Box::new(|_| {}),
+            case(&vectors, "expired").file,
+            OfflineLicenseError::Expired,
+        ),
+        (
+            "hwid mismatch",
+            Box::new(|c| c.hwid_override = Some("otherhwid".to_string())),
+            good.file.clone(),
+            OfflineLicenseError::HwidMismatch,
+        ),
+        (
+            "wrong app",
+            Box::new(|c| c.app_id = "other-app".to_string()),
+            good.file.clone(),
+            OfflineLicenseError::WrongApp,
+        ),
+        (
+            "unsupported version",
+            Box::new(|_| {}),
+            case(&vectors, "unsupported_version").file,
+            OfflineLicenseError::UnsupportedVersion,
+        ),
+        (
+            "bad armor",
+            Box::new(|_| {}),
+            format!(
+                "{}\n-----BEGIN AUTHFORGE LICENSE-----",
+                case(&vectors, "bad_armor_garbage").file
+            ),
+            OfflineLicenseError::BadArmor,
+        ),
     ];
 
     for (name, mutate, file, want) in cases {
@@ -295,7 +373,11 @@ fn login_from_file_rejects_with_typed_errors() {
         assert_eq!(result.map(|_| ()), Err(want.clone()), "case {name}");
         assert!(!client.is_authenticated(), "case {name}");
         let recorded = failures.lock().unwrap().clone();
-        assert_eq!(recorded, vec![format!("offline_login_failed: {}", want.code())], "case {name}");
+        assert_eq!(
+            recorded,
+            vec![format!("offline_login_failed: {}", want.code())],
+            "case {name}"
+        );
     }
 }
 
@@ -317,21 +399,24 @@ fn login_from_file_reads_from_disk_and_verify_is_side_effect_free() {
     assert!(client.is_authenticated());
 
     let missing = dir.join("missing.authforge").to_string_lossy().to_string();
-    assert!(matches!(client.login_from_file(&missing), Err(OfflineLicenseError::ReadError(_))));
+    assert!(matches!(
+        client.login_from_file(&missing),
+        Err(OfflineLicenseError::ReadError(_))
+    ));
 
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[derive(Deserialize)]
 struct ActivationRequestVectors {
-    cases: Vec<ActivationRequestCase>
+    cases: Vec<ActivationRequestCase>,
 }
 
 #[derive(Deserialize)]
 struct ActivationRequestCase {
     name: String,
     file: String,
-    inputs: Option<ActivationRequestInputs>
+    inputs: Option<ActivationRequestInputs>,
 }
 
 #[derive(Deserialize)]
@@ -346,13 +431,14 @@ struct ActivationRequestInputs {
     os: Option<String>,
     sdk: Option<String>,
     #[serde(rename = "licenseKey")]
-    license_key: Option<String>
+    license_key: Option<String>,
 }
 
 #[test]
 fn create_activation_request_matches_vectors() {
     let vectors: ActivationRequestVectors =
-        serde_json::from_str(include_str!("../activation_request_vectors.json")).expect("valid request vector json");
+        serde_json::from_str(include_str!("../activation_request_vectors.json"))
+            .expect("valid request vector json");
     let dummy_key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
     for c in &vectors.cases {
         let Some(inputs) = &c.inputs else {
@@ -373,7 +459,7 @@ fn create_activation_request_matches_vectors() {
             machine_name: inputs.machine_name.clone(),
             os: inputs.os.clone(),
             sdk: inputs.sdk.clone(),
-            license_key: Some(inputs.license_key.clone().unwrap_or_default())
+            license_key: Some(inputs.license_key.clone().unwrap_or_default()),
         });
         assert_eq!(got, c.file, "case {}", c.name);
         assert_eq!(
