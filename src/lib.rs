@@ -438,6 +438,7 @@ enum SigningContext<'a> {
 struct ClientInner {
     cfg: RuntimeConfig,
     hwid: String,
+    hwid_source: &'static str,
     state: Arc<Mutex<SessionState>>,
     stop_signal: Arc<AtomicBool>,
     /// Wakes the heartbeat thread from a timed wait (logout, drop, restart).
@@ -659,7 +660,13 @@ impl AuthForgeClient {
         #[allow(deprecated)]
         let online_heartbeat =
             config.online_heartbeat || matches!(config.heartbeat_mode, HeartbeatMode::Server);
-        let hwid = resolve_hwid(&config.app_id, config.hwid_override);
+        let (hwid, hwid_source, fallback_reason) =
+            resolve_hwid(&config.app_id, config.hwid_override);
+        if let Some(reason) = fallback_reason {
+            warn(&format!(
+                "AuthForge: could not read the OS machine id ({reason}); using the legacy fingerprint as the HWID"
+            ));
+        }
         let heartbeat_interval = match config.heartbeat_interval {
             0 => 900,
             secs => secs.max(10),
@@ -696,6 +703,7 @@ impl AuthForgeClient {
         let inner = ClientInner {
             cfg: runtime_cfg,
             hwid,
+            hwid_source,
             state: Arc::new(Mutex::new(SessionState {
                 authenticated: false,
                 session_kind: None,
@@ -940,6 +948,16 @@ impl AuthForgeClient {
     /// an offline `.authforge` file can be bound to it.
     pub fn hwid(&self) -> &str {
         &self.inner.hwid
+    }
+
+    /// Where [`Self::hwid`] comes from: `"machine-id"` (the operating
+    /// system's machine id), `"override"` (`hwid_override`) or `"legacy"`:
+    /// no OS machine id could be read, so the HWID is derived from the
+    /// pre-2.0 fingerprint of hostname, OS and MAC address, which changes
+    /// when any of them does. The SDK prints one warning on stderr, with the
+    /// reason, when it falls back.
+    pub fn hwid_source(&self) -> &str {
+        self.inner.hwid_source
     }
 
     /// Build an activation request (`.authforge-request`) for this machine.
@@ -2905,8 +2923,8 @@ fn read_license_file_input(path_or_text: &str) -> Result<String, OfflineLicenseE
 // the OS machine id (macOS IOPlatformUUID, Linux /etc/machine-id, Windows MachineGuid).
 // Every SDK derives the same value; conformance is pinned by hwid_vectors.json.
 const HWID_V2_PREFIX: &str = "authforge-hwid-v2|";
-#[cfg(any(target_os = "macos", target_os = "windows"))]
-const MACHINE_ID_COMMAND_TIMEOUT: Duration = Duration::from_secs(2);
+#[cfg(target_os = "macos")]
+const MACHINE_ID_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 #[cfg(target_os = "linux")]
 const LINUX_MACHINE_ID_PATHS: [&str; 2] = ["/etc/machine-id", "/var/lib/dbus/machine-id"];
 
@@ -2968,8 +2986,10 @@ fn parse_ioreg_platform_uuid(output: &str) -> Option<String> {
     None
 }
 
-/// Extract MachineGuid from `reg.exe query ... /v MachineGuid` output.
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+/// Extract MachineGuid from `reg.exe query ... /v MachineGuid` output. The
+/// SDK reads the registry directly; this parser stays for the shared
+/// `hwid_vectors.json` cases and the live Windows test.
+#[cfg(test)]
 fn parse_reg_query_machine_guid(output: &str) -> Option<String> {
     for line in output.split('\n') {
         let tokens: Vec<&str> = line
@@ -2986,10 +3006,10 @@ fn parse_reg_query_machine_guid(output: &str) -> Option<String> {
     None
 }
 
-/// Run a command with stdout captured, stderr/stdin discarded, and a hard timeout.
-/// Any failure (spawn error, timeout, non-zero exit, non-UTF-8 output) is `None`.
-#[cfg(any(target_os = "macos", target_os = "windows"))]
-fn run_machine_id_command(mut command: std::process::Command) -> Option<String> {
+/// Run a command with stdout captured, stderr/stdin discarded, and a hard
+/// timeout. The error says what went wrong (for the fallback warning).
+#[cfg(target_os = "macos")]
+fn run_machine_id_command(mut command: std::process::Command) -> Result<String, String> {
     use std::io::Read;
     use std::process::Stdio;
 
@@ -2997,9 +3017,14 @@ fn run_machine_id_command(mut command: std::process::Command) -> Option<String> 
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    let mut child = command.spawn().ok()?;
+    let mut child = command
+        .spawn()
+        .map_err(|err| format!("could not run ioreg: {err}"))?;
     // Drain stdout on a thread so a large output cannot block the child on a full pipe.
-    let mut stdout = child.stdout.take()?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "could not read the ioreg output".to_string())?;
     let reader = thread::spawn(move || {
         let mut buf = Vec::new();
         let _ = stdout.read_to_end(&mut buf);
@@ -3008,68 +3033,125 @@ fn run_machine_id_command(mut command: std::process::Command) -> Option<String> 
     let deadline = Instant::now() + MACHINE_ID_COMMAND_TIMEOUT;
     let status = loop {
         match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
+            Ok(Some(status)) => break Ok(status),
             Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
-            _ => {
+            outcome => {
                 let _ = child.kill();
                 let _ = child.wait();
-                break None;
+                break Err(match outcome {
+                    Err(err) => format!("could not wait for ioreg: {err}"),
+                    _ => format!(
+                        "ioreg did not finish within {} s",
+                        MACHINE_ID_COMMAND_TIMEOUT.as_secs()
+                    ),
+                });
             }
         }
     };
-    let output = reader.join().ok()?;
-    if !status?.success() {
-        return None;
+    let output = reader
+        .join()
+        .map_err(|_| "could not read the ioreg output".to_string())?;
+    let status = status?;
+    if !status.success() {
+        return Err(format!("ioreg failed ({status})"));
     }
-    String::from_utf8(output).ok()
+    String::from_utf8(output).map_err(|_| "the ioreg output is not UTF-8".to_string())
 }
 
+/// `IOPlatformUUID`, asking `ioreg` twice before giving up: a busy machine
+/// at login can be slow to answer the first time.
 #[cfg(target_os = "macos")]
-fn read_os_machine_id() -> Option<String> {
-    let mut command = std::process::Command::new("/usr/sbin/ioreg");
-    command.args(["-rd1", "-c", "IOPlatformExpertDevice"]);
-    let output = run_machine_id_command(command)?;
-    normalize_machine_id(&parse_ioreg_platform_uuid(&output)?)
+fn read_os_machine_id() -> Result<String, String> {
+    let mut failure = String::new();
+    for _ in 0..2 {
+        let mut command = std::process::Command::new("/usr/sbin/ioreg");
+        command.args(["-rd1", "-c", "IOPlatformExpertDevice"]);
+        match run_machine_id_command(command) {
+            Ok(output) => {
+                let uuid = parse_ioreg_platform_uuid(&output)
+                    .ok_or_else(|| "no IOPlatformUUID in the ioreg output".to_string())?;
+                return normalize_machine_id(&uuid)
+                    .ok_or_else(|| "IOPlatformUUID is not a valid machine id".to_string());
+            }
+            Err(reason) => failure = reason,
+        }
+    }
+    Err(failure)
 }
 
 #[cfg(target_os = "linux")]
-fn read_os_machine_id() -> Option<String> {
-    LINUX_MACHINE_ID_PATHS.iter().find_map(|path| {
-        std::fs::read_to_string(path)
-            .ok()
-            .and_then(|raw| normalize_machine_id(&raw))
-    })
+fn read_os_machine_id() -> Result<String, String> {
+    LINUX_MACHINE_ID_PATHS
+        .iter()
+        .find_map(|path| {
+            std::fs::read_to_string(path)
+                .ok()
+                .and_then(|raw| normalize_machine_id(&raw))
+        })
+        .ok_or_else(|| {
+            format!(
+                "no valid machine id in {}",
+                LINUX_MACHINE_ID_PATHS.join(" or ")
+            )
+        })
 }
 
+/// `HKLM\SOFTWARE\Microsoft\Cryptography\MachineGuid` in the 64-bit view of
+/// the registry, read in-process (no `reg.exe`, no console window).
 #[cfg(target_os = "windows")]
-fn read_os_machine_id() -> Option<String> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+fn read_os_machine_id() -> Result<String, String> {
+    use std::ffi::c_void;
 
-    let system_root = std::env::var("SystemRoot")
-        .ok()
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| "C:\\Windows".to_string());
-    let reg_exe = std::path::PathBuf::from(system_root)
-        .join("System32")
-        .join("reg.exe");
-    let mut command = std::process::Command::new(reg_exe);
-    command
-        .args([
-            "query",
-            "HKLM\\SOFTWARE\\Microsoft\\Cryptography",
-            "/v",
-            "MachineGuid",
-            "/reg:64",
-        ])
-        .creation_flags(CREATE_NO_WINDOW);
-    let output = run_machine_id_command(command)?;
-    normalize_machine_id(&parse_reg_query_machine_guid(&output)?)
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegGetValueW(
+            hkey: isize,
+            sub_key: *const u16,
+            value: *const u16,
+            flags: u32,
+            value_type: *mut u32,
+            data: *mut c_void,
+            data_size: *mut u32,
+        ) -> i32;
+    }
+    // HKEY_LOCAL_MACHINE is the sign-extended 0x80000002.
+    const HKEY_LOCAL_MACHINE: isize = 0x8000_0002_u32 as i32 as isize;
+    const RRF_RT_REG_SZ: u32 = 0x0000_0002;
+    const RRF_SUBKEY_WOW6464KEY: u32 = 0x0001_0000;
+
+    let wide = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let sub_key = wide("SOFTWARE\\Microsoft\\Cryptography");
+    let value = wide("MachineGuid");
+    let mut data = [0u16; 128];
+    let mut data_size = std::mem::size_of_val(&data) as u32;
+    // SAFETY: both names are NUL-terminated UTF-16 strings that outlive the
+    // call; `data` is writable for `data_size` bytes, and RegGetValueW writes
+    // at most that many and stores the length it wrote in `data_size`.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            sub_key.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY,
+            std::ptr::null_mut(),
+            data.as_mut_ptr().cast(),
+            &mut data_size,
+        )
+    };
+    if status != 0 {
+        return Err(format!(
+            "reading MachineGuid from the registry failed with error {status}"
+        ));
+    }
+    let length = (data_size as usize / 2).min(data.len());
+    let text = String::from_utf16_lossy(&data[..length]);
+    normalize_machine_id(text.trim_end_matches('\0'))
+        .ok_or_else(|| "MachineGuid is not a valid machine id".to_string())
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-fn read_os_machine_id() -> Option<String> {
-    None
+fn read_os_machine_id() -> Result<String, String> {
+    Err(format!("no machine id source on {}", std::env::consts::OS))
 }
 
 /// Pre-2.0 fingerprint, kept only as the fallback when no OS machine id is readable.
@@ -3092,17 +3174,37 @@ fn legacy_fingerprint() -> String {
     hex_lower(&hasher.finalize())
 }
 
-fn generate_hwid(app_id: &str) -> String {
-    let machine_id =
-        read_os_machine_id().unwrap_or_else(|| format!("legacy:{}", legacy_fingerprint()));
-    hwid_from_machine_id(app_id, &machine_id)
+/// [`AuthForgeClient::hwid_source`] values.
+const HWID_SOURCE_MACHINE_ID: &str = "machine-id";
+const HWID_SOURCE_LEGACY: &str = "legacy";
+const HWID_SOURCE_OVERRIDE: &str = "override";
+
+/// The HWID for `app_id` on this machine, its source, and why the OS
+/// machine id could not be used when the source is the legacy fingerprint.
+fn generate_hwid(app_id: &str) -> (String, &'static str, Option<String>) {
+    match read_os_machine_id() {
+        Ok(machine_id) => (
+            hwid_from_machine_id(app_id, &machine_id),
+            HWID_SOURCE_MACHINE_ID,
+            None,
+        ),
+        Err(reason) => (
+            hwid_from_machine_id(app_id, &format!("legacy:{}", legacy_fingerprint())),
+            HWID_SOURCE_LEGACY,
+            Some(reason),
+        ),
+    }
 }
 
-fn resolve_hwid(app_id: &str, hwid_override: Option<String>) -> String {
+/// `hwid_override` (trimmed) when set, else [`generate_hwid`].
+fn resolve_hwid(
+    app_id: &str,
+    hwid_override: Option<String>,
+) -> (String, &'static str, Option<String>) {
     if let Some(value) = hwid_override {
         let trimmed = value.trim();
         if !trimmed.is_empty() {
-            return trimmed.to_string();
+            return (trimmed.to_string(), HWID_SOURCE_OVERRIDE, None);
         }
     }
     generate_hwid(app_id)
@@ -3192,19 +3294,93 @@ mod hwid_tests {
 
     #[test]
     fn override_is_used_verbatim_after_trim() {
-        assert_eq!(resolve_hwid("app", Some("  my-hwid \n".into())), "my-hwid");
+        assert_eq!(
+            resolve_hwid("app", Some("  my-hwid \n".into())),
+            ("my-hwid".to_string(), "override", None)
+        );
         assert_eq!(
             resolve_hwid("app", Some("   ".into())),
             generate_hwid("app")
         );
+        let client = AuthForgeClient::new(AuthForgeConfig {
+            hwid_override: Some("tg:42".into()),
+            ..Default::default()
+        });
+        assert_eq!(client.hwid(), "tg:42");
+        assert_eq!(client.hwid_source(), "override");
     }
 
     #[test]
     fn hwid_is_app_scoped_and_stable() {
-        let a = generate_hwid("app-a");
-        assert_eq!(a, generate_hwid("app-a"));
-        assert_ne!(a, generate_hwid("app-b"));
+        let (a, _, _) = generate_hwid("app-a");
+        assert_eq!(a, generate_hwid("app-a").0);
+        assert_ne!(a, generate_hwid("app-b").0);
         assert_eq!(a.len(), 64);
+    }
+
+    thread_local! {
+        static WARNINGS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    fn record_warning(message: &str) {
+        WARNINGS.with(|warnings| warnings.borrow_mut().push(message.to_string()));
+    }
+
+    /// The machines the tests run on (developer machines, CI on Windows,
+    /// macOS and Linux) all have an OS machine id: the legacy fallback must
+    /// not be taken, and nothing is printed.
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    #[test]
+    fn the_os_machine_id_is_used_where_it_exists() {
+        let machine_id = read_os_machine_id().expect("the OS machine id");
+        let client = AuthForgeClient::with_warn(
+            AuthForgeConfig {
+                app_id: "live-test-app".into(),
+                ..Default::default()
+            },
+            record_warning,
+        );
+        assert_eq!(client.hwid_source(), "machine-id");
+        assert_eq!(
+            client.hwid(),
+            hwid_from_machine_id("live-test-app", &machine_id)
+        );
+        WARNINGS.with(|warnings| {
+            let warnings = warnings.borrow();
+            assert!(warnings.is_empty(), "{warnings:?}");
+        });
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn live_windows_hwid_matches_reg_query() {
+        // reg.exe only as an independent reading to compare with; the SDK
+        // reads the registry itself.
+        let output = std::process::Command::new("reg")
+            .args([
+                "query",
+                "HKLM\\SOFTWARE\\Microsoft\\Cryptography",
+                "/v",
+                "MachineGuid",
+                "/reg:64",
+            ])
+            .output()
+            .expect("run reg.exe");
+        let raw = parse_reg_query_machine_guid(&String::from_utf8_lossy(&output.stdout))
+            .expect("MachineGuid");
+        let expected = normalize_machine_id(&raw).expect("valid MachineGuid");
+        assert_eq!(read_os_machine_id().as_deref(), Ok(expected.as_str()));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn live_linux_hwid_matches_the_machine_id_file() {
+        let expected = LINUX_MACHINE_ID_PATHS
+            .iter()
+            .find_map(|path| std::fs::read_to_string(path).ok())
+            .and_then(|raw| normalize_machine_id(&raw))
+            .expect("a machine id file");
+        assert_eq!(read_os_machine_id().as_deref(), Ok(expected.as_str()));
     }
 
     #[cfg(target_os = "macos")]
