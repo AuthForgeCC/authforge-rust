@@ -324,7 +324,7 @@ pub(crate) fn test_client(
 ) -> AuthForgeClient {
     let mut client = AuthForgeClient::with_warn(config, warn);
     let inner = Arc::get_mut(&mut client.inner).expect("unique client");
-    inner.sleep = |_| {};
+    inner.sleep = Some(|_| {});
     inner.start_background_checks = false;
     clocks.install(inner);
     client

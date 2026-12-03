@@ -82,7 +82,7 @@ fn client_for(url: &str, configure: impl FnOnce(&mut AuthForgeConfig)) -> AuthFo
     let mut client = AuthForgeClient::new(cfg);
     Arc::get_mut(&mut client.inner)
         .expect("unique client")
-        .sleep = no_sleep;
+        .sleep = Some(no_sleep);
     client
 }
 

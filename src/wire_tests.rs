@@ -439,7 +439,7 @@ fn retried_requests_identify_the_sdk_too() {
     let mut client = client_for(&server.url, |_| {});
     Arc::get_mut(&mut client.inner)
         .expect("unique client")
-        .sleep = no_sleep;
+        .sleep = Some(no_sleep);
 
     let err = client
         .validate_license(LICENSE_KEY)

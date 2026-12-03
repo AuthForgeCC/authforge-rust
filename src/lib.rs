@@ -3,7 +3,7 @@ use std::fmt;
 use std::io::{self, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -447,7 +447,8 @@ struct ClientInner {
     heartbeat_wake: Mutex<()>,
     heartbeat_wake_cvar: Condvar,
     heartbeat_handle: Mutex<Option<JoinHandle<()>>>,
-    sleep: fn(Duration),
+    /// Test seam: replaces every retry pause (see [`Self::retry_pause`]).
+    sleep: Option<fn(Duration)>,
     warn: fn(&str),
     /// The two clocks the session's lifetime is measured with (test seams,
     /// like `sleep` and `warn`): Unix seconds, and seconds that never go back.
@@ -513,30 +514,54 @@ impl ClientInner {
         }
     }
 
-    /// Wait until `deadline`, [`Self::stop_signal`] becomes true, or [`Self::wake_heartbeat_waiters`].
-    /// Returns `true` if the worker should exit (stop requested).
+    /// Waits until `deadline` or until stop is requested; `true` when stop
+    /// was requested. The flag is read under `heartbeat_wake`, and
+    /// [`Self::request_stop`] sets it under the same lock, so a stop that
+    /// comes just before the wait still ends it at once.
     fn wait_until_heartbeat_deadline(&self, deadline: Instant) -> bool {
-        while !self.stop_signal.load(Ordering::SeqCst) {
+        let mut guard = self
+            .heartbeat_wake
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if self.stop_signal.load(Ordering::SeqCst) {
+                return true;
+            }
             let now = Instant::now();
             if now >= deadline {
                 return false;
             }
-            let timeout = deadline.duration_since(now);
-            let guard = self
-                .heartbeat_wake
-                .lock()
-                .expect("authforge heartbeat wake mutex poisoned");
-            let (guard, _wait) = self
+            guard = self
                 .heartbeat_wake_cvar
-                .wait_timeout(guard, timeout)
-                .expect("authforge heartbeat condvar poisoned");
-            drop(guard);
+                .wait_timeout(guard, deadline - now)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
         }
-        true
     }
 
-    fn wake_heartbeat_waiters(&self) {
+    /// Stops background checks: sets the stop flag and wakes the worker
+    /// from its wait between checks or before a retry.
+    fn request_stop(&self) {
+        let _wake = self
+            .heartbeat_wake
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.stop_signal.store(true, Ordering::SeqCst);
         self.heartbeat_wake_cvar.notify_all();
+    }
+
+    /// The pause before a retry. A background request's pause (check-in,
+    /// renewal) ends at once when stop is requested, and `false` then gives
+    /// the request up; a foreground one (login, self-ban) just sleeps.
+    fn retry_pause(&self, duration: Duration, background: bool) -> bool {
+        if let Some(sleep) = self.sleep {
+            sleep(duration);
+        } else if background {
+            return !self.wait_until_heartbeat_deadline(Instant::now() + duration);
+        } else {
+            thread::sleep(duration);
+        }
+        !(background && self.stop_signal.load(Ordering::SeqCst))
     }
 }
 
@@ -725,7 +750,7 @@ impl AuthForgeClient {
             heartbeat_wake: Mutex::new(()),
             heartbeat_wake_cvar: Condvar::new(),
             heartbeat_handle: Mutex::new(None),
-            sleep: thread::sleep,
+            sleep: None,
             warn,
             wall_clock: Box::new(wall_clock_now),
             monotonic_clock: Box::new(monotonic_clock_now),
@@ -837,6 +862,7 @@ impl AuthForgeClient {
                 &request,
                 true,
                 self.inner.cfg.request_timeout,
+                false,
             )?;
             if !is_success_status(&response.status) {
                 let code = response
@@ -870,6 +896,7 @@ impl AuthForgeClient {
             &request,
             true,
             self.inner.cfg.request_timeout,
+            false,
         )?;
         if !is_success_status(&response.status) {
             let code = response
@@ -881,7 +908,7 @@ impl AuthForgeClient {
     }
 
     pub fn logout(&self) {
-        self.inner.stop_signal.store(true, Ordering::SeqCst);
+        self.inner.request_stop();
         {
             let mut state = self
                 .inner
@@ -891,7 +918,6 @@ impl AuthForgeClient {
             state.generation += 1;
             state.clear();
         }
-        self.inner.wake_heartbeat_waiters();
         self.detach_heartbeat_worker_if_running();
     }
 
@@ -1136,6 +1162,7 @@ impl AuthForgeClient {
             &request,
             false,
             self.inner.cfg.request_timeout,
+            false,
         )?;
         if !is_success_status(&response.status) {
             return Err(server_verdict_error(response.error));
@@ -1243,6 +1270,7 @@ impl AuthForgeClient {
             &request,
             invoke_on_network_failure,
             self.inner.cfg.request_timeout,
+            false,
         )?;
         let payload = self.verify_signed_response(
             response,
@@ -1313,6 +1341,7 @@ impl AuthForgeClient {
             &request,
             false,
             self.inner.cfg.heartbeat_request_timeout,
+            true,
         )?;
         if self.is_stale_heartbeat(generation) {
             return Ok(());
@@ -1372,6 +1401,7 @@ impl AuthForgeClient {
             &request,
             false,
             self.inner.cfg.heartbeat_request_timeout,
+            true,
         )?;
         if self.is_stale_heartbeat(generation) {
             return Ok(());
@@ -1481,6 +1511,7 @@ impl AuthForgeClient {
         body: &T,
         invoke_on_network_failure: bool,
         timeout_secs: u64,
+        background: bool,
     ) -> Result<(SignedResponse, Option<String>), AuthForgeError> {
         if self.inner.cfg.refused_api_base_url {
             return Err(AuthForgeError::Other(format!(
@@ -1537,7 +1568,9 @@ impl AuthForgeClient {
                 Err(UreqError::Transport(err)) => {
                     if !network_retried {
                         network_retried = true;
-                        (self.inner.sleep)(Duration::from_secs(2));
+                        if !self.inner.retry_pause(Duration::from_secs(2), background) {
+                            return Err(stopped_error());
+                        }
                         continue;
                     }
                     if invoke_on_network_failure {
@@ -1562,7 +1595,10 @@ impl AuthForgeClient {
             let is_rate_limited = response_error_code(&parsed).as_deref() == Some("rate_limited")
                 || (status_code == 429 && !has_error_code);
             if is_rate_limited && rate_attempt < 2 {
-                (self.inner.sleep)(Duration::from_secs(if rate_attempt == 0 { 2 } else { 5 }));
+                let pause = Duration::from_secs(if rate_attempt == 0 { 2 } else { 5 });
+                if !self.inner.retry_pause(pause, background) {
+                    return Err(stopped_error());
+                }
                 rate_attempt += 1;
                 continue;
             }
@@ -1740,9 +1776,10 @@ impl AuthForgeClient {
             }
             state.generation += 1;
             state.clear();
-            self.inner.stop_signal.store(true, Ordering::SeqCst);
+            // Still under the state lock: a login that replaces this session
+            // afterwards clears the flag for its own worker.
+            self.inner.request_stop();
         }
-        self.inner.wake_heartbeat_waiters();
         true
     }
 
@@ -1789,8 +1826,7 @@ impl AuthForgeClient {
     }
 
     fn stop_heartbeat_thread(&self) {
-        self.inner.stop_signal.store(true, Ordering::SeqCst);
-        self.inner.wake_heartbeat_waiters();
+        self.inner.request_stop();
         self.join_heartbeat_worker_if_running();
     }
 }
@@ -1805,9 +1841,14 @@ impl Clone for AuthForgeClient {
 }
 
 impl Drop for AuthForgeClient {
+    /// Stops background checks without waiting for one in flight: the
+    /// worker keeps its own reference to the client's state, writes nothing
+    /// once stopped, and exits when its request returns (at most the
+    /// background request timeout).
     fn drop(&mut self) {
         if !self.worker {
-            self.stop_heartbeat_thread();
+            self.inner.request_stop();
+            self.detach_heartbeat_worker_if_running();
         }
     }
 }
@@ -2201,7 +2242,7 @@ mod heartbeat_tests {
         configure(&mut config);
         let mut client = AuthForgeClient::new(config);
         let inner = Arc::get_mut(&mut client.inner).expect("unique client");
-        inner.sleep = record_sleep;
+        inner.sleep = Some(record_sleep);
         inner.warn = record_warning;
         seed_session(&client, SEED_TOKEN, epoch_now() + 3600);
         client
@@ -2711,6 +2752,62 @@ mod heartbeat_tests {
         }
     }
 
+    /// SDK-CPP-DTOR-1, Rust part: dropping the client never waits for the
+    /// background thread's request.
+    #[test]
+    fn dropping_the_client_does_not_wait_for_a_check_in_in_flight() {
+        let (reached_tx, reached_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let server = MockServer::start(vec![Reply::Gated {
+            reached: reached_tx,
+            release: release_rx,
+            status: 500,
+            body: r#"{"status":"failed","error":"system_error"}"#.to_string(),
+        }]);
+        let mut client = client_with(&server.url, |config| {
+            config.heartbeat_request_timeout = Some(30);
+        });
+        Arc::get_mut(&mut client.inner)
+            .expect("unique client")
+            .cfg
+            .heartbeat_interval = 0;
+        client.start_heartbeat_thread();
+        reached_rx.recv_timeout(WAIT).expect("check-in in flight");
+        let started = Instant::now();
+        drop(client);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "drop waited {:?}",
+            started.elapsed()
+        );
+        let _ = release_tx.send(());
+    }
+
+    /// A stop during the pause before a retry ends the pause at once, and
+    /// the retry is not sent.
+    #[test]
+    fn stopping_wakes_a_check_in_waiting_to_retry() {
+        let server = MockServer::start(vec![failed(429, "rate_limited")]);
+        let mut client = client_with(&server.url, |_| {});
+        let inner = Arc::get_mut(&mut client.inner).expect("unique client");
+        inner.cfg.heartbeat_interval = 0;
+        inner.sleep = None;
+        client.start_heartbeat_thread();
+        let deadline = Instant::now() + WAIT;
+        while server.requests() == 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(server.requests(), 1);
+        let started = Instant::now();
+        client.stop_heartbeat_thread();
+        assert!(
+            started.elapsed() < Duration::from_millis(1500),
+            "the retry pause was not interrupted: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(server.requests(), 1);
+    }
+
     #[test]
     fn late_heartbeat_response_cannot_restore_a_replaced_session() {
         for body in [
@@ -2987,6 +3084,13 @@ fn is_refused_base_url(url: &str) -> bool {
         None => host_and_port.split(':').next().unwrap_or_default(),
     };
     !(host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1")
+}
+
+/// A background request given up because the client was stopped (logout,
+/// drop) during its retry pause. Never reported: the stopped session's
+/// background check drops it.
+fn stopped_error() -> AuthForgeError {
+    AuthForgeError::NetworkError("stopped: the client was logged out or dropped".to_string())
 }
 
 fn read_license_file_input(path_or_text: &str) -> Result<String, OfflineLicenseError> {
