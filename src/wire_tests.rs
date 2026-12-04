@@ -82,15 +82,14 @@ impl SigningServer {
                     headers,
                     body: serde_json::from_str(body_text).unwrap_or(Value::Null),
                 };
-                match respond(&request) {
-                    Reply::Signed(payload) => write_response(
-                        &mut stream,
-                        200,
-                        &signed_body(payload, &request.body["nonce"]),
-                    ),
-                    Reply::Raw(status, body) => write_response(&mut stream, status, &body),
-                }
+                let (status, body) = match respond(&request) {
+                    Reply::Signed(payload) => (200, signed_body(payload, &request.body["nonce"])),
+                    Reply::Raw(status, body) => (status, body),
+                };
+                // Recorded before the reply is written: once the client has
+                // its answer, a test may read the requests at once.
                 recorded.lock().expect("requests").push(request);
+                write_response(&mut stream, status, &body);
             }
         });
         Self { url, requests }
