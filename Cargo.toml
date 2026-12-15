@@ -8,8 +8,8 @@ readme = "README.md"
 repository = "https://github.com/AuthForgeCC/authforge-rust"
 homepage = "https://authforge.cc"
 documentation = "https://docs.rs/authforge"
-keywords = ["authforge", "license", "licensing", "authentication", "hwid"]
-categories = ["authentication", "api-bindings"]
+keywords = ["authforge", "license", "licensing", "license-key", "hwid"]
+categories = ["api-bindings", "development-tools"]
 
 [dependencies]
 sha2 = "0.10"
