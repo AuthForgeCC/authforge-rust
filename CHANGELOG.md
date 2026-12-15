@@ -1,5 +1,12 @@
 # Changelog
 
+## 3.0.1
+
+### Package
+
+- The crate is filed under licensing on crates.io: the keyword `authentication` is replaced by `license-key`, and the categories are `api-bindings` and `development-tools` instead of `authentication` and `api-bindings`.
+- No code changes: the SDK behaves exactly as 3.0.0 and only reports version 3.0.1 (`authforge-rust/3.0.1` in the `X-AuthForge-SDK` header).
+
 ## 3.0.0
 
 ### Breaking
