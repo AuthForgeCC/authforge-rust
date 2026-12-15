@@ -23,6 +23,7 @@ Everything in this list ships in `src/lib.rs` today:
 - **Grace period by default, opt-in online check-ins** (see [Grace period and online check-ins](#grace-period-and-online-check-ins)).
 - **Session renewal** (`auto_renew`, on by default): a running app stays licensed past the session TTL without a new `login()` (see [Session renewal](#session-renewal)).
 - **Offline license files (`.authforge`)**: `login_from_file` / `verify_license_file` verify a cloud-minted, Ed25519-signed file with zero network access for air-gapped machines.
+- **Self-serve offline activation** (`activate_offline(license_key, path)`): one online call (`POST /auth/offline/activate`) turns a license key into a lifetime, HWID-bound `.authforge` file for this machine, verified and written to `path`; the app then runs from the file with no network. Needs the app secret (see [Self-serve offline activation](#self-serve-offline-activation)).
 - **Self-ban** (`self_ban(...)`) for anti-tamper response, both pre-session and post-session.
 - **Grace period duration control** (`session_ttl_seconds`) with server-side clamping to `[3600, 604800]` (1h to 7d).
 - **App variables / license variables** for feature flags and tiered licensing.
