@@ -27,6 +27,12 @@ pub(crate) enum Reply {
         app_variables: Option<Value>,
         license_variables: Option<Value>,
     },
+    /// A success whose signed payload also carries these fields, in this
+    /// order, after the standard ones.
+    SuccessWith {
+        lifetime: i64,
+        fields: Vec<(&'static str, Value)>,
+    },
     /// HTTP `status` with `{"status":"failed","error":error}`.
     Error { status: u16, error: String },
     /// HTTP `status` with this body as it is.
@@ -193,6 +199,22 @@ fn answer(
             app_variables,
             license_variables,
         } => {
+            let fields = [
+                ("appVariables", app_variables),
+                ("licenseVariables", license_variables),
+            ]
+            .into_iter()
+            .filter_map(|(name, value)| value.map(|value| (name, value)))
+            .collect();
+            answer(
+                stream,
+                Reply::SuccessWith { lifetime, fields },
+                body,
+                shared,
+                issuer,
+            );
+        }
+        Reply::SuccessWith { lifetime, fields } => {
             let response = {
                 let mut shared = shared.lock().expect("server state");
                 shared.successes += 1;
@@ -202,10 +224,7 @@ fn answer(
                     shared.clock,
                     lifetime,
                     shared.successes,
-                    [
-                        ("appVariables", app_variables),
-                        ("licenseVariables", license_variables),
-                    ],
+                    fields,
                 );
                 shared.last_token = Some(token);
                 response
@@ -237,7 +256,7 @@ fn signed_session(
     clock: i64,
     lifetime: i64,
     n: u64,
-    variables: [(&str, Option<Value>); 2],
+    more: Vec<(&'static str, Value)>,
 ) -> (String, String) {
     let expires_in = clock + lifetime;
     let token_json = object(&[
@@ -261,11 +280,7 @@ fn signed_session(
         ("maxHwidSlots", 1.into()),
         ("hwidCount", 1.into()),
     ];
-    for (name, value) in variables {
-        if let Some(value) = value {
-            fields.push((name, value));
-        }
-    }
+    fields.extend(more);
     let payload = STANDARD.encode(object(&fields));
     let signature = STANDARD.encode(issuer.signing_key.sign(payload.as_bytes()).to_bytes());
     let response = object(&[

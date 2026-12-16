@@ -42,6 +42,21 @@ struct OfflineCase {
     #[serde(rename = "signatureBase64")]
     signature_base64: Option<String>,
     payload: Option<Value>,
+    /// `Some(None)` for `null`: the license must report no update window.
+    /// `None` when the case does not say.
+    #[serde(
+        default,
+        rename = "expectUpdatesUntil",
+        deserialize_with = "present_or_null"
+    )]
+    expect_updates_until: Option<Option<String>>,
+}
+
+fn present_or_null<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer).map(Some)
 }
 
 fn load_vectors() -> OfflineVectors {
@@ -74,6 +89,7 @@ fn opts_for(c: &OfflineCase) -> VerifyLicenseFileOptions {
 #[test]
 fn every_vector_case_matches_expected_result() {
     let vectors = load_vectors();
+    let mut update_window_cases = 0;
     for c in &vectors.cases {
         let result = verify_license_file(&c.file, &opts_for(c));
         let got = match &result {
@@ -86,7 +102,17 @@ fn every_vector_case_matches_expected_result() {
             assert_eq!(Some(&lic.payload_base64), c.payload_base64.as_ref());
             assert_eq!(Some(&lic.signature_base64), c.signature_base64.as_ref());
         }
+        if let Some(expected) = &c.expect_updates_until {
+            update_window_cases += 1;
+            let lic = result
+                .as_ref()
+                .unwrap_or_else(|err| panic!("case {}: {err}", c.name));
+            assert_eq!(&lic.updates_until(), expected, "case {}", c.name);
+        }
     }
+    // good_bound (none), a window, one that has ended, and two values that
+    // are not a non-empty string.
+    assert_eq!(update_window_cases, 5);
 }
 
 #[test]
@@ -170,6 +196,9 @@ fn login_from_file_is_offline_and_starts_no_heartbeat() {
         .expect("offline license present");
     assert_eq!(offline.jti, lic.jti);
     assert_eq!(offline.expires_at, None);
+    // This file has no update window.
+    assert_eq!(lic.updates_until(), None);
+    assert_eq!(client.get_updates_until(), None);
     let vars = client.get_license_variables().expect("license variables");
     assert_eq!(vars.get("tier"), Some(&Value::String("pro".to_string())));
     let app_vars = client.get_app_variables().expect("app variables");

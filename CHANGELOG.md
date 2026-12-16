@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `get_updates_until()`: the end of the license's update window (`updatesUntil`, ISO 8601) from the latest signed payload (login, renewal, check-in) or the offline file, or `None` when the license has none. `validate_license_with_updates_until()` is `validate_license()` with the date beside the result, and `OfflineLicense::updates_until()` reports it for the file `verify_license_file()`, `login_from_file()` and `get_offline_license()` return. The SDK decides nothing from the date: a license whose window has ended logs in like any other. Needs no change in an app that does not use it.
+- These are methods, not fields: `LoginResult` and `OfflineLicense` are unchanged, so code that builds either with a struct literal still compiles. `NEXT_MAJOR.md` lists the fields for the next major version.
+- The shared vectors cover it: four cases in `offline_license_vectors.json` and the `update_window` scenario in `session_scenario_vectors.json`.
+
 ## 3.0.1
 
 ### Package

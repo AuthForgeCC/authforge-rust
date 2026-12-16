@@ -3,7 +3,8 @@
 //! new client and a new scripted server per scenario, the SDK's clocks moved
 //! through the test seam, `tick` running one background check
 //! synchronously, and every step's requests, login result,
-//! `is_authenticated`, variables and reported failures checked.
+//! `is_authenticated`, variables, update window and reported failures
+//! checked.
 
 use super::session_test_server::{test_client, FakeClocks, Issuer, Reply, ScriptedServer};
 use super::*;
@@ -18,10 +19,17 @@ fn text(value: &Value) -> &str {
 
 fn reply(entry: &Value) -> Reply {
     match text(&entry["kind"]) {
-        "success" => Reply::Success {
+        // A success payload has updatesUntil, appVariables and
+        // licenseVariables when the entry lists them.
+        "success" => Reply::SuccessWith {
             lifetime: entry["lifetimeSeconds"].as_i64().expect("lifetimeSeconds"),
-            app_variables: entry.get("appVariables").cloned(),
-            license_variables: entry.get("licenseVariables").cloned(),
+            fields: ["updatesUntil", "appVariables", "licenseVariables"]
+                .into_iter()
+                .filter_map(|name| match entry.get(name) {
+                    None | Some(Value::Null) => None,
+                    Some(value) => Some((name, value.clone())),
+                })
+                .collect(),
         },
         "error" => Reply::error(
             u16::try_from(entry["status"].as_u64().expect("status")).expect("an HTTP status"),
@@ -56,13 +64,18 @@ fn session_scenarios() {
         text(&vectors["publicKey"])
     );
     let scenarios = vectors["scenarios"].as_array().expect("scenarios");
-    assert_eq!(scenarios.len(), 4);
+    assert_eq!(scenarios.len(), 5);
+    let mut update_window_steps = 0;
     for scenario in scenarios {
-        run_scenario(&vectors, &seed, scenario);
+        update_window_steps += run_scenario(&vectors, &seed, scenario);
     }
+    // The four steps of `update_window` and one of `login_responses`.
+    assert_eq!(update_window_steps, 5);
 }
 
-fn run_scenario(vectors: &Value, seed: &[u8; 32], scenario: &Value) {
+/// Runs one scenario and returns how many of its steps say what the SDK
+/// must report as the end of the update window.
+fn run_scenario(vectors: &Value, seed: &[u8; 32], scenario: &Value) -> usize {
     let name = text(&scenario["name"]);
     let app = &vectors["app"];
     let (app_id, app_secret, license_key) = (
@@ -116,6 +129,7 @@ fn run_scenario(vectors: &Value, seed: &[u8; 32], scenario: &Value) {
 
     let mut first_hwid: Option<String> = None;
     let mut nonces: HashSet<String> = HashSet::new();
+    let mut update_window_steps = 0;
     for (index, step) in scenario["steps"]
         .as_array()
         .expect("steps")
@@ -237,6 +251,23 @@ fn run_scenario(vectors: &Value, seed: &[u8; 32], scenario: &Value) {
                 "{label}: licenseVariables"
             );
         }
+        if let Some(wanted) = expect.get("updatesUntil") {
+            update_window_steps += 1;
+            // The accessor, and the session data it reads.
+            assert_eq!(
+                client.get_updates_until().as_deref(),
+                wanted.as_str(),
+                "{label}: updatesUntil"
+            );
+            let session_data = client.get_session_data();
+            assert_eq!(
+                session_data
+                    .as_ref()
+                    .and_then(|data| data.get("updatesUntil")),
+                Some(wanted).filter(|wanted| !wanted.is_null()),
+                "{label}: updatesUntil of the session data"
+            );
+        }
         if let Some(wanted) = expect.get("failures") {
             let wanted: Vec<&str> = wanted
                 .as_array()
@@ -251,4 +282,5 @@ fn run_scenario(vectors: &Value, seed: &[u8; 32], scenario: &Value) {
             );
         }
     }
+    update_window_steps
 }

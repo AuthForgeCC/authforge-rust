@@ -28,6 +28,7 @@ Everything in this list ships in `src/lib.rs` today:
 - **Self-ban** (`self_ban(...)`) for anti-tamper response, both pre-session and post-session.
 - **Grace period duration control** (`session_ttl_seconds`) with server-side clamping to `[3600, 604800]` (1h to 7d).
 - **App variables / license variables** for feature flags and tiered licensing.
+- **Update windows**: `get_updates_until()` reports the signed end of the license's update window, for apps that charge for major upgrades or sell a year of updates (see [Update windows](#update-windows)).
 - **Automatic retries**: once (after 2 s) when a request got no HTTP response, and up to twice (2 s, then 5 s) after a rate limit. Every attempt carries a fresh nonce.
 - **SDK identification**: every request to the AuthForge API carries the header `X-AuthForge-SDK: authforge-rust/<crate version>`.
 - **Returns `Result` instead of exiting**: unlike the Python/Node/C#/C++ SDKs, the Rust SDK never exits the process; `login`/`validate_license` return `Result` and background failures are reported through `on_heartbeat_failure` (typed) or `on_failure` (see [Background check failures](#background-check-failures)).
@@ -279,7 +280,7 @@ Since 2.0 every AuthForge SDK derives the same HWID for the same app and machine
 
 `authforge::verify_license_file(text, &opts)` (crate function) and `client.verify_license_file(path_or_text)` perform the same checks without touching client state. Errors are the `OfflineLicenseError` enum, in check order: `BadArmor`, `BadSignature`, `UnsupportedVersion`, `MalformedPayload`, `WrongApp`, `Expired`, `HwidMismatch` (plus `ReadError` when a path cannot be read); `.code()` gives the cross-SDK string. `login_from_file` also reports `offline_login_failed: <code>` through `on_failure`. These are separate from the `AuthForgeError` enum used by the online APIs.
 
-File format (version 1): PEM-style armor with informational headers, a base64 JSON payload (`v`, `appId`, `licenseKey`, `jti`, `kid`, `issuedAt`, `expiresAt`, `hwid` policy, optional label/variable snapshots) and a detached Ed25519 signature over the UTF-8 bytes of the base64 payload string - the same contract as `/auth/validate`. See `offline_license_vectors.json` for conformance vectors.
+File format (version 1): PEM-style armor with informational headers, a base64 JSON payload (`v`, `appId`, `licenseKey`, `jti`, `kid`, `issuedAt`, `expiresAt`, `hwid` policy, optional label, `updatesUntil` and variable snapshots) and a detached Ed25519 signature over the UTF-8 bytes of the base64 payload string - the same contract as `/auth/validate`. See `offline_license_vectors.json` for conformance vectors.
 
 ## Self-serve offline activation
 
@@ -371,6 +372,33 @@ Machines cloned from one disk image share its machine id: containers built from 
 
 For non-device identities (for example Telegram users), pass `hwid_override` such as `tg:<user_id>`.
 
+## Update windows
+
+A license can carry `updatesUntil`: the date up to which the customer is entitled to new versions. You set it when you create the license, or a commerce mapping sets it from the purchase and moves it forward on each renewal. The SDK reports the date and decides nothing from it. A license whose window has ended logs in like any other, so what an out-of-window build does is your app's choice: compare the date with the build's own date.
+
+```rust
+use authforge::parse_iso8601_ms;
+
+const BUILD_DATE: &str = "2027-02-10T00:00:00Z"; // written into the app by your build
+
+client.login(license_key)?;
+// An ISO 8601 string, or None: the license has no window.
+if let Some(updates_until) = client.get_updates_until() {
+    let built = parse_iso8601_ms(BUILD_DATE);
+    let until = parse_iso8601_ms(&updates_until);
+    if built.zip(until).is_some_and(|(built, until)| built > until) {
+        // This build is newer than the customer's update window:
+        // point them at the renewal, or at the last version they are entitled to.
+    }
+}
+```
+
+- `parse_iso8601_ms` is the SDK's own date parser: epoch milliseconds, or `None` for text that is not an ISO 8601 date and time.
+- `get_updates_until()` reads the latest signed payload: the login, a renewal, and every check-in. With `online_heartbeat: true` a renewed subscription reaches a running app at its next check-in.
+- `validate_license_with_updates_until(license_key)` is `validate_license` with the date beside the result: `Ok((result, updates_until))`, where `updates_until` is `None` when the license has no window. `LoginResult` has no field for it in this major version, because a new field would break code that builds a `LoginResult`; after `login`, use `get_updates_until()`.
+- In an offline file it is the value at the time the file was made (`OfflineLicense::updates_until()` on the license `login_from_file`, `verify_license_file` and `get_offline_license` return; also `get_updates_until()`). A later renewal reaches that machine only with a new file.
+- `None` means the license has no window, not that it has ended. The usual reading is "no limit".
+
 ## Migrating from HeartbeatMode
 
 `AuthForgeConfig.heartbeat_mode` and the `HeartbeatMode` enum are deprecated. The old field still works but emits deprecation warnings. If both fields are set, either one enables online check-ins: `HeartbeatMode::Server` is not overridden by `online_heartbeat: false`.
@@ -409,11 +437,12 @@ With online check-ins, a desktop app running 6h/day at a 15-minute interval burn
 - `AuthForgeClient::new(config: AuthForgeConfig) -> Self`: builds the client from the [config](#config-options). It sends no request; the first one is `login`, `validate_license` or `activate_offline`.
 - `login(&self, license_key: &str) -> Result<LoginResult, AuthForgeError>`
 - `validate_license(&self, license_key: &str) -> Result<LoginResult, AuthForgeError>`: same `/auth/validate` + verification as `login`, without storing session or starting the background thread; **`on_failure` is not called** for network errors on this path
+- `validate_license_with_updates_until(&self, license_key: &str) -> Result<(LoginResult, Option<String>), AuthForgeError>`: `validate_license`, with the end of the license's update window from the same signed payload (`None` when the license has none); see [Update windows](#update-windows)
 - `self_ban(&self, license_key: Option<&str>, session_token: Option<&str>, revoke_license: bool, blacklist_hwid: bool, blacklist_ip: bool) -> Result<(), AuthForgeError>`: pass `false` for `blacklist_ip` unless you mean to block everyone behind that IP address (see [Self-ban](#self-ban-tamper-response))
 - `login_from_file(&self, path_or_text: &str) -> Result<OfflineLicense, OfflineLicenseError>`: authorizes from an offline `.authforge` file with no network; never starts the background thread; failures are echoed to `on_failure` as `offline_login_failed: <code>`
 - `activate_offline(&self, license_key: &str, path: Option<&Path>) -> Result<(), AuthForgeError>`: [self-serve offline activation](#self-serve-offline-activation). One online call returns a lifetime `.authforge` file for this machine; it is verified, written to `path` and starts an offline session. Needs the app secret
 - `verify_license_file(&self, path_or_text: &str) -> Result<OfflineLicense, OfflineLicenseError>`: same checks without changing state
-- `get_offline_license(&self) -> Option<OfflineLicense>`: the offline file in use (`jti`, `expires_at`, `hwid_policy`, …)
+- `get_offline_license(&self) -> Option<OfflineLicense>`: the offline file in use (`jti`, `expires_at`, `hwid_policy`, …, and `updates_until()`: the file's update window)
 - `get_session_kind(&self) -> Option<SessionKind>`: `Some(SessionKind::Online)`, `Some(SessionKind::Offline)`, or `None` when logged out
 - `hwid(&self) -> &str`: the HWID this client sends (or `hwid_override`); customers share it to receive a bound file
 - `hwid_source(&self) -> &str`: `"machine-id"`, `"legacy"` (fallback, see [Hardware ID](#hardware-id)) or `"override"`
@@ -423,6 +452,7 @@ With online check-ins, a desktop app running 6h/day at a 15-minute interval burn
 - `get_session_data(&self) -> Option<serde_json::Value>`
 - `get_app_variables(&self) -> Option<std::collections::HashMap<String, serde_json::Value>>`
 - `get_license_variables(&self) -> Option<std::collections::HashMap<String, serde_json::Value>>`
+- `get_updates_until(&self) -> Option<String>`: end of the license's update window (ISO 8601) from the latest signed payload or the offline file; `None` when the license has none or there is no session. Informational: see [Update windows](#update-windows)
 
 Functions exported from the crate root, usable without a client:
 

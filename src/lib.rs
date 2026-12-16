@@ -785,6 +785,24 @@ impl AuthForgeClient {
     /// On transport failure after retries, returns [`AuthForgeError::NetworkError`] without
     /// invoking `on_failure` (unlike [`Self::login`], which uses the network-failure hook).
     pub fn validate_license(&self, license_key: &str) -> Result<LoginResult, AuthForgeError> {
+        self.validate_license_with_updates_until(license_key)
+            .map(|(result, _)| result)
+    }
+
+    /// [`Self::validate_license`], and with it the end of the license's
+    /// update window (ISO 8601) from the same signed payload: `None` when
+    /// the license has none. Starts no session, so
+    /// [`Self::get_updates_until`] does not change. The SDK decides nothing
+    /// from the date: a license whose window has ended validates like any
+    /// other.
+    ///
+    /// The date is returned beside the result because a new field in
+    /// [`LoginResult`] would break code that builds one; it becomes a field
+    /// in the next major version.
+    pub fn validate_license_with_updates_until(
+        &self,
+        license_key: &str,
+    ) -> Result<(LoginResult, Option<String>), AuthForgeError> {
         if self.inner.cfg.app_id.trim().is_empty()
             || self.inner.cfg.app_secret.trim().is_empty()
             || self.inner.cfg.public_keys.is_empty()
@@ -795,8 +813,9 @@ impl AuthForgeClient {
             return Err(AuthForgeError::InvalidKey);
         }
 
-        let (result, _, _) = self.validate_payload_only(license_key, false)?;
-        Ok(result)
+        let (result, payload, _) = self.validate_payload_only(license_key, false)?;
+        let updates_until = offline::updates_until_from(payload.other.get("updatesUntil"));
+        Ok((result, updates_until))
     }
 
     /// Tamper response: reports this device to AuthForge, which can revoke
@@ -962,6 +981,23 @@ impl AuthForgeClient {
             .lock()
             .ok()
             .and_then(|state| state.session_data.clone())
+    }
+
+    /// The end of the license's update window (ISO 8601), or `None` when
+    /// the license has none or the client holds no session. It comes from
+    /// the latest signed payload: a login, a renewal, a check-in (so it
+    /// follows a renewal of the customer's subscription while the app runs
+    /// with online check-ins), or the offline file, where it is the value at
+    /// the time the file was made. The SDK decides nothing from it: a license
+    /// whose window has ended logs in like any other. Compare it with the
+    /// date of your build.
+    pub fn get_updates_until(&self) -> Option<String> {
+        self.inner.state.lock().ok().and_then(|state| {
+            state
+                .session_data
+                .as_ref()
+                .and_then(|data| offline::updates_until_from(data.get("updatesUntil")))
+        })
     }
 
     pub fn get_app_variables(&self) -> Option<HashMap<String, Value>> {
@@ -1909,6 +1945,9 @@ mod renewal_tests;
 
 #[cfg(test)]
 mod session_scenario_tests;
+
+#[cfg(test)]
+mod update_window_tests;
 
 #[cfg(test)]
 mod validate_license_tests {

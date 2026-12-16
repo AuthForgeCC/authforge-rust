@@ -255,6 +255,17 @@ where
     Option::<String>::deserialize(deserializer).map(Some)
 }
 
+impl OfflineLicense {
+    /// The end of the license's update window (ISO 8601) as it was when the
+    /// file was made, or `None` when the license had none. A later renewal
+    /// reaches this machine only with a new file. Read from the signed
+    /// [`Self::payload`]. Reported, never acted on: a file whose window has
+    /// ended verifies like any other.
+    pub fn updates_until(&self) -> Option<String> {
+        updates_until_from(self.payload.get("updatesUntil"))
+    }
+}
+
 /// Options for [`verify_license_file`].
 #[derive(Debug, Clone, Default)]
 pub struct VerifyLicenseFileOptions {
@@ -267,6 +278,19 @@ pub struct VerifyLicenseFileOptions {
     pub hwid: Option<String>,
     /// Clock override in epoch milliseconds (tests). `None` = now.
     pub now_epoch_ms: Option<i64>,
+}
+
+/// The `updatesUntil` of a signed payload (a login, renewal or check-in
+/// answer, or an offline license file): the end of the license's update
+/// window as the server signed it, an ISO 8601 string. `None` when the
+/// license has no window, which is also what a value that is not a non-empty
+/// string counts as. The SDK reports it and decides nothing from it: a
+/// license whose window has ended logs in like any other.
+pub(crate) fn updates_until_from(value: Option<&Value>) -> Option<String> {
+    match value {
+        Some(Value::String(text)) if !text.is_empty() => Some(text.clone()),
+        _ => None,
+    }
 }
 
 fn non_empty(value: Option<String>) -> Result<String, OfflineLicenseError> {
