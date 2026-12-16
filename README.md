@@ -24,6 +24,7 @@ Everything in this list ships in `src/lib.rs` today:
 - **Session renewal** (`auto_renew`, on by default): a running app stays licensed past the session TTL without a new `login()` (see [Session renewal](#session-renewal)).
 - **Offline license files (`.authforge`)**: `login_from_file` / `verify_license_file` verify a cloud-minted, Ed25519-signed file with zero network access for air-gapped machines.
 - **Self-serve offline activation** (`activate_offline(license_key, path)`): one online call (`POST /auth/offline/activate`) turns a license key into a lifetime, HWID-bound `.authforge` file for this machine, verified and written to `path`; the app then runs from the file with no network. Needs the app secret (see [Self-serve offline activation](#self-serve-offline-activation)).
+- **Activation requests** (`create_activation_request(opts)`): an unsigned `.authforge-request` text that carries this machine's HWID, which the customer sends you so you can mint an offline file bound to it. No network and no secret.
 - **Self-ban** (`self_ban(...)`) for anti-tamper response, both pre-session and post-session.
 - **Grace period duration control** (`session_ttl_seconds`) with server-side clamping to `[3600, 604800]` (1h to 7d).
 - **App variables / license variables** for feature flags and tiered licensing.
@@ -405,6 +406,7 @@ With online check-ins, a desktop app running 6h/day at a 15-minute interval burn
 
 ## Methods
 
+- `AuthForgeClient::new(config: AuthForgeConfig) -> Self`: builds the client from the [config](#config-options). It sends no request; the first one is `login`, `validate_license` or `activate_offline`.
 - `login(&self, license_key: &str) -> Result<LoginResult, AuthForgeError>`
 - `validate_license(&self, license_key: &str) -> Result<LoginResult, AuthForgeError>`: same `/auth/validate` + verification as `login`, without storing session or starting the background thread; **`on_failure` is not called** for network errors on this path
 - `self_ban(&self, license_key: Option<&str>, session_token: Option<&str>, revoke_license: bool, blacklist_hwid: bool, blacklist_ip: bool) -> Result<(), AuthForgeError>`: pass `false` for `blacklist_ip` unless you mean to block everyone behind that IP address (see [Self-ban](#self-ban-tamper-response))
@@ -421,6 +423,12 @@ With online check-ins, a desktop app running 6h/day at a 15-minute interval burn
 - `get_session_data(&self) -> Option<serde_json::Value>`
 - `get_app_variables(&self) -> Option<std::collections::HashMap<String, serde_json::Value>>`
 - `get_license_variables(&self) -> Option<std::collections::HashMap<String, serde_json::Value>>`
+
+Functions exported from the crate root, usable without a client:
+
+- `parse_license_file(text: &str) -> Result<ParsedLicenseFile, OfflineLicenseError>`: splits armored `.authforge` text into its headers, the base64 payload the signature covers and the base64 signature. It checks nothing; `verify_license_file` is what verifies a file.
+- `format_activation_request(app_id, hwid, created_at, machine_name, os, sdk, license_key) -> String`: the armored `.authforge-request` text from explicit fields. `create_activation_request` calls it with this machine's values.
+- `parse_iso8601_ms(value: &str) -> Option<i64>`: `YYYY-MM-DDTHH:MM:SS[.fff][Z|±HH:MM]` as epoch milliseconds, or `None` for anything else. For comparing the dates the SDK reports without a date-time crate.
 
 ## Error handling
 
