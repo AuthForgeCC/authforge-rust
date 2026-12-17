@@ -472,7 +472,8 @@ Errors are returned as `AuthForgeError`, including:
 - `NoCredits`
 - `AppBurnCapReached`
 - `Blocked`
-- `RateLimited`
+- `RateLimited` (`rate_limited` without an explanation, as an older server answers)
+- `RateLimitedWithDetail(String)` (`rate_limited` with the server's explanation; the string is the whole message)
 - `ReplayDetected`
 - `AppDisabled`
 - `SessionExpired` (the server's `session_expired`, and also local session TTL expiry)
@@ -486,8 +487,10 @@ Errors are returned as `AuthForgeError`, including:
 
 `err.code()` returns the machine-readable code for any variant, `err.to_string()` its `Display` form, and `err.is_transient()` / `err.is_fatal()` its classification (see [Background check failures](#background-check-failures)). `AuthForgeError` implements `std::error::Error`. It is `#[non_exhaustive]`, so a `match` on it needs a `_ =>` arm; later minor releases may add variants for new server codes.
 
+A rate limit has two variants and one code. When the server says which limit was hit and when its one-minute window ends, the failure is `RateLimitedWithDetail(message)`, and `err.to_string()` is for example `rate_limited: this license was checked more than 20 times in the last minute; retry in 37 seconds`. Without that (an older server) it is `RateLimited`, and `err.to_string()` is `rate_limited`. Both have the code `rate_limited` and are transient, so handle a rate limit with `err.code() == "rate_limited"` (or match both variants) and show `err.to_string()`. The explanation comes from the server's unsigned answer and is for display only: the SDK decides nothing from it, and your app should not either.
+
 Retry behavior is handled inside the internal HTTP request layer:
-- `rate_limited`, or a 429 without an error code: retry after 2s, then 5s (max 3 attempts total). A 429 with `no_credits`, `demo_quota_exceeded` or `app_burn_cap_reached` is not retried
+- `rate_limited`, or a 429 without an error code: retry after 2s, then 5s (max 3 attempts total). A 429 with `no_credits`, `demo_quota_exceeded` or `app_burn_cap_reached` is not retried. The pauses are fixed: the SDK does not wait the `retryAfter` a `rate_limited` answer names
 - no HTTP response at all (connection refused or reset, closed before an answer, timed out): retry once after 2s. Any other HTTP response is final
 - every attempt carries a fresh nonce (the server records a nonce before it answers, so a retry with the same one would be refused as a replay), and its answer is checked against that attempt's nonce
 - a background request (check-in, renewal) waiting to retry is given up at once when the client is logged out or dropped

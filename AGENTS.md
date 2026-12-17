@@ -151,6 +151,7 @@ Full set: invalid_app, invalid_key, expired, revoked, hwid_mismatch, no_credits,
 
 Notes:
 - `replay_detected` comes from `/auth/validate` and `/auth/renew` (a renewal runs validate's checks), never from `/auth/heartbeat`. `rate_limited` can be returned by `/auth/validate`, `/auth/renew` (validate's limits) and `/auth/heartbeat` (heartbeat is license-limited at 6/min and has no app-layer IP limit).
+- `rate_limited` has two variants: `AuthForgeError::RateLimited` (no explanation, as an older server answers) and `AuthForgeError::RateLimitedWithDetail(message)` when the server says which limit was hit and when its one-minute window ends (`err.to_string()` is then for example `rate_limited: this license was checked more than 20 times in the last minute; retry in 37 seconds`). Test `err.code() == "rate_limited"` or match both variants, never `RateLimited` alone, and show `err.to_string()` to the user. The explanation is unsigned and for display only: do not parse it or sleep on it. The SDK's own retries (after 2 s, then 5 s) do not depend on it.
 - On check-ins, `hwid_mismatch` means this HWID is no longer bound to the license (for example after an HWID reset), and `blocked` means the HWID or IP is blacklisted or not on the app's whitelist.
 - `signature_mismatch` (`AuthForgeError::SignatureMismatch`, SDK code, fatal) means the response was not signed by a configured public key, or it is a signed `/auth/validate`, `/auth/renew` or `/auth/heartbeat` response for a different HWID or license key than this client's.
 

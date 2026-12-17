@@ -172,7 +172,21 @@ pub enum AuthForgeError {
     NoCredits,
     AppBurnCapReached,
     Blocked,
+    /// `rate_limited` without an explanation (an older server, or an
+    /// explanation with no valid field). A server that says which limit was
+    /// hit answers with [`Self::RateLimitedWithDetail`] instead: to handle a
+    /// rate limit, compare `err.code()` with `"rate_limited"` or match both
+    /// variants.
     RateLimited,
+    /// `rate_limited` with the server's explanation: which limit was hit
+    /// and when its one-minute window ends. The string is the whole message
+    /// (the `Display` form), for example `rate_limited: this license was
+    /// checked more than 20 times in the last minute; retry in 37 seconds`.
+    /// [`Self::code`] is `"rate_limited"` and the failure is transient, as
+    /// for [`Self::RateLimited`]. The explanation is not signed: show it,
+    /// decide nothing from it. The SDK does not wait on it either: its
+    /// retries (after 2 s, then 5 s) are the same with and without it.
+    RateLimitedWithDetail(String),
     ReplayDetected,
     AppDisabled,
     SessionExpired,
@@ -203,7 +217,7 @@ impl AuthForgeError {
             Self::NoCredits => "no_credits",
             Self::AppBurnCapReached => "app_burn_cap_reached",
             Self::Blocked => "blocked",
-            Self::RateLimited => "rate_limited",
+            Self::RateLimited | Self::RateLimitedWithDetail(_) => "rate_limited",
             Self::ReplayDetected => "replay_detected",
             Self::AppDisabled => "app_disabled",
             Self::SessionExpired => "session_expired",
@@ -249,6 +263,7 @@ impl fmt::Display for AuthForgeError {
                 write!(f, "{}: {detail}", self.code())
             }
             Self::NetworkError(detail) | Self::Other(detail) => f.write_str(detail),
+            Self::RateLimitedWithDetail(message) => f.write_str(message),
             _ => f.write_str(self.code()),
         }
     }
@@ -584,6 +599,14 @@ struct SignedResponse {
     /// never breaks parsing of the other endpoints' responses.
     file: Option<Value>,
     replay: Option<Value>,
+    /// A `rate_limited` answer's explanation (see [`rate_limit_message`]).
+    /// Raw JSON, so a value of the wrong type is left out of the message
+    /// and never makes the response unparseable.
+    limit: Option<Value>,
+    #[serde(rename = "limitPerMinute")]
+    limit_per_minute: Option<Value>,
+    #[serde(rename = "retryAfter")]
+    retry_after: Option<Value>,
 }
 
 #[derive(Deserialize, Serialize, Clone)]
@@ -886,8 +909,9 @@ impl AuthForgeClient {
             if !is_success_status(&response.status) {
                 let code = response
                     .error
+                    .clone()
                     .unwrap_or_else(|| "unknown_error".to_string());
-                return Err(map_server_error(&code));
+                return Err(response_error(&code, &response));
             }
             return Ok(());
         }
@@ -920,8 +944,9 @@ impl AuthForgeClient {
         if !is_success_status(&response.status) {
             let code = response
                 .error
+                .clone()
                 .unwrap_or_else(|| "unknown_error".to_string());
-            return Err(map_server_error(&code));
+            return Err(response_error(&code, &response));
         }
         Ok(())
     }
@@ -1201,7 +1226,7 @@ impl AuthForgeClient {
             false,
         )?;
         if !is_success_status(&response.status) {
-            return Err(server_verdict_error(response.error));
+            return Err(server_verdict_error(&response));
         }
         let file = response
             .file
@@ -1655,7 +1680,7 @@ impl AuthForgeClient {
         license_key: &str,
     ) -> Result<SignedPayload, AuthForgeError> {
         if !is_success_status(&response.status) {
-            return Err(server_verdict_error(response.error));
+            return Err(server_verdict_error(&response));
         }
 
         let payload_b64 = response
@@ -1936,6 +1961,9 @@ mod self_serve_activation_tests;
 
 #[cfg(test)]
 mod wire_tests;
+
+#[cfg(test)]
+mod rate_limit_tests;
 
 #[cfg(test)]
 mod session_test_server;
@@ -3038,7 +3066,9 @@ fn heartbeat_failure_error(response: &SignedResponse) -> AuthForgeError {
         .as_str()
         .is_some_and(|status| status.trim().eq_ignore_ascii_case("failed"));
     match response.error.as_deref().map(str::trim) {
-        Some(code) if failed && !code.is_empty() => map_server_error(&code.to_ascii_lowercase()),
+        Some(code) if failed && !code.is_empty() => {
+            response_error(&code.to_ascii_lowercase(), response)
+        }
         _ => AuthForgeError::Other(format!(
             "unexpected_response: status={}, error={}",
             response.status,
@@ -3049,12 +3079,72 @@ fn heartbeat_failure_error(response: &SignedResponse) -> AuthForgeError {
 
 /// The error for a failed `/auth/validate` or `/auth/offline/activate`
 /// response: the normalized server code, or `unknown_error` without one.
-fn server_verdict_error(error: Option<String>) -> AuthForgeError {
-    let code = error
+fn server_verdict_error(response: &SignedResponse) -> AuthForgeError {
+    let code = response
+        .error
+        .as_deref()
         .map(|code| code.trim().to_ascii_lowercase())
         .filter(|code| !code.is_empty())
         .unwrap_or_else(|| "unknown_error".to_string());
-    map_server_error(&code)
+    response_error(&code, response)
+}
+
+/// The error for the server code `code` of `response`: [`map_server_error`],
+/// and for `rate_limited` the explanation the response carries, if any.
+fn response_error(code: &str, response: &SignedResponse) -> AuthForgeError {
+    match map_server_error(code) {
+        AuthForgeError::RateLimited => match rate_limit_message(response) {
+            Some(message) => AuthForgeError::RateLimitedWithDetail(message),
+            None => AuthForgeError::RateLimited,
+        },
+        err => err,
+    }
+}
+
+/// The message for a `rate_limited` answer that says which limit was hit
+/// (`limit` with `limitPerMinute`) or when its one-minute window ends
+/// (`retryAfter`), or `None` when it carries neither in a valid form, as
+/// from an older server.
+///
+/// These fields are not signed, so anyone on the network path can forge
+/// them. They are used for this text only: nothing waits on `retryAfter`,
+/// and no text from the response is copied (`limit` only selects one of the
+/// sentences below). `limit` counts when it is exactly one of the five
+/// names, `limitPerMinute` when it is a whole number from 1 to 100000 and
+/// `retryAfter` when it is a whole number from 1 to 60; a string, a
+/// fraction or any other value does not count.
+fn rate_limit_message(response: &SignedResponse) -> Option<String> {
+    let whole_number = |value: &Option<Value>, max: u64| {
+        value
+            .as_ref()
+            .and_then(Value::as_u64)
+            .filter(|number| (1..=max).contains(number))
+    };
+    let limit = response.limit.as_ref().and_then(Value::as_str);
+    let limit_part = match (limit, whole_number(&response.limit_per_minute, 100_000)) {
+        (Some("license"), Some(n)) => Some(format!(
+            "this license was checked more than {n} times in the last minute"
+        )),
+        (Some("seat" | "device"), Some(n)) => Some(format!(
+            "this device checked this license more than {n} times in the last minute"
+        )),
+        (Some("shared_license"), Some(n)) => Some(format!(
+            "this license was checked more than {n} times in the last minute across all its devices"
+        )),
+        (Some("ip"), Some(n)) => Some(format!(
+            "this IP address sent more than {n} requests in the last minute"
+        )),
+        _ => None,
+    };
+    let retry_part = whole_number(&response.retry_after, 60).map(|seconds| match seconds {
+        1 => "retry in 1 second".to_string(),
+        _ => format!("retry in {seconds} seconds"),
+    });
+    match (limit_part, retry_part) {
+        (Some(limit), Some(retry)) => Some(format!("rate_limited: {limit}; {retry}")),
+        (Some(part), None) | (None, Some(part)) => Some(format!("rate_limited: {part}")),
+        (None, None) => None,
+    }
 }
 
 fn map_server_error(error: &str) -> AuthForgeError {

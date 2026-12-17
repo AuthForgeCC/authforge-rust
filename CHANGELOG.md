@@ -8,6 +8,13 @@
 - These are methods, not fields: `LoginResult` and `OfflineLicense` are unchanged, so code that builds either with a struct literal still compiles. `NEXT_MAJOR.md` lists the fields for the next major version.
 - The shared vectors cover it: four cases in `offline_license_vectors.json` and the `update_window` scenario in `session_scenario_vectors.json`.
 
+### Changes
+
+- **A `rate_limited` failure says which limit was hit and when its window ends.** The server now explains the answer (`limit`, `limitPerMinute`, `retryAfter`), and `err.to_string()` shows it, for example `rate_limited: this license was checked more than 20 times in the last minute; retry in 37 seconds`. The code is unchanged: `err.code()` is `rate_limited` and the failure is transient, on `login`, `validate_license`, `activate_offline`, `self_ban`, check-ins and renewals. An older server, or an answer without a valid field, gives the bare `rate_limited` exactly as before.
+- **An explained rate limit is the new variant `AuthForgeError::RateLimitedWithDetail(String)`**; the string is the whole message. `RateLimited` is a unit variant and cannot carry text, and it still is what a bare answer arrives as. Code that matches `AuthForgeError::RateLimited` alone does not see an explained rate limit: compare `err.code()` with `"rate_limited"`, or match both variants. The enum is `#[non_exhaustive]`, so nothing stops compiling. `NEXT_MAJOR.md` lists one variant for both.
+- The text comes from the server's unsigned answer and is for display only. The SDK decides nothing from it and copies no text out of the response: the message is one of the SDK's own sentences with two checked numbers. Nothing waits on `retryAfter`: the retries are unchanged (after 2 s, then 5 s, then the failure is reported).
+- The legacy `on_failure` callback receives a background failure's `Display` form, so for an explained rate limit it receives the longer text, which starts with `rate_limited: `. `on_heartbeat_failure` receives the error as before, and the stderr warning printed without a callback still names the code only.
+
 ## 3.0.1
 
 ### Package
