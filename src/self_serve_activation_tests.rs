@@ -331,29 +331,98 @@ fn without_a_path_nothing_is_written_and_the_session_starts() {
     assert!(server.take_requests().is_empty());
 }
 
+/// A client without an app secret is no longer refused before the request:
+/// it activates against an app that does not require the secret, and its
+/// request has the vector's body fields less `appSecret`.
 #[test]
-fn missing_app_secret_fails_fast_without_a_request() {
+fn without_an_app_secret_the_request_is_sent_without_the_field() {
+    let vectors = vectors();
+    let config = &vectors["config"];
+    let license_key = config["licenseKey"].as_str().unwrap();
+    let case = &vectors["cases"][0];
+    assert_eq!(case["name"], "activated_new_machine");
+    let server = MockServer::start(201, case["response"]["body"].to_string());
+    let mut expected: Vec<&str> = vectors["request"]["bodyFields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|field| field.as_str().unwrap())
+        .filter(|field| *field != "appSecret")
+        .collect();
+    expected.sort_unstable();
+    assert_eq!(expected, ["appId", "hwid", "licenseKey", "nonce"]);
+
+    for secret in ["", "   "] {
+        let dir = TempDir::new("no-secret");
+        let path = dir.0.join("license.authforge");
+        let client = client_for(&server.url, |cfg| cfg.app_secret = secret.into());
+        use_test_nonce();
+        client
+            .activate_offline(license_key, Some(&path))
+            .unwrap_or_else(|err| panic!("{secret:?}: {err:?}"));
+
+        let requests = server.take_requests();
+        assert_eq!(requests.len(), 1, "{secret:?}");
+        assert_eq!(requests[0].method, "POST");
+        assert_eq!(requests[0].path, "/auth/offline/activate");
+        let body = requests[0].body.as_object().expect("a JSON object body");
+        let mut fields: Vec<&str> = body.keys().map(String::as_str).collect();
+        fields.sort_unstable();
+        assert_eq!(fields, expected, "{secret:?}: body fields");
+        assert_eq!(body["appId"], config["appId"]);
+        assert_eq!(body["licenseKey"], config["licenseKey"]);
+        assert_eq!(body["hwid"], config["hwid"]);
+        assert_eq!(body["nonce"].as_str(), Some(NONCE));
+
+        // The same outcome as with a secret: the file, then an offline session.
+        assert_eq!(
+            fs::read(&path).expect("the license file"),
+            case["expect"]["fileWritten"].as_str().unwrap().as_bytes(),
+            "{secret:?}"
+        );
+        assert!(client.is_authenticated(), "{secret:?}");
+        assert_eq!(client.get_session_kind(), Some(SessionKind::Offline));
+    }
+}
+
+/// An app that requires its app secret refuses the activation of a client
+/// without one: definitive, one request, nothing written, no session.
+#[test]
+fn an_app_that_requires_its_secret_refuses_the_activation() {
+    let server = MockServer::start(
+        401,
+        r#"{"status":"failed","error":"app_secret_required"}"#.to_string(),
+    );
+    let dir = TempDir::new("secret-required");
+    let path = dir.0.join("license.authforge");
+    let client = client_for(&server.url, |cfg| cfg.app_secret = String::new());
+    let err = client
+        .activate_offline("TEST-KEY0-0000-0000", Some(&path))
+        .expect_err("refused");
+    assert!(matches!(err, AuthForgeError::AppSecretRequired), "{err:?}");
+    assert_eq!(err.code(), "app_secret_required");
+    assert!(err.is_fatal());
+    assert!(
+        err.to_string()
+            .ends_with("the app's Settings, General, App secret requirement"),
+        "{err}"
+    );
+    assert_eq!(server.take_requests().len(), 1);
+    assert!(!path.exists());
+    assert!(dir.entries("").is_empty());
+    assert_unauthenticated("secret required", &client);
+}
+
+#[test]
+fn a_missing_key_app_id_or_public_key_fails_fast_without_a_request() {
     let server = MockServer::start(
         500,
         r#"{"status":"failed","error":"system_error"}"#.to_string(),
     );
-    let dir = TempDir::new("no-secret");
+    let dir = TempDir::new("fail-fast");
     let path = dir.0.join("license.authforge");
-    for secret in ["", "   "] {
-        let client = client_for(&server.url, |cfg| cfg.app_secret = secret.into());
-        let err = client
-            .activate_offline("TEST-KEY0-0000-0000", Some(&path))
-            .expect_err("no secret");
-        assert!(matches!(err, AuthForgeError::InvalidApp), "{err:?}");
-        assert!(
-            server.take_requests().is_empty(),
-            "request sent without a secret"
-        );
-        assert!(!path.exists());
-        assert_unauthenticated("no secret", &client);
-    }
 
-    // Fail-fast order: the license key is checked before the app secret.
+    // The license key is checked first, with and without an app secret.
     for secret in ["test-app-secret", ""] {
         let client = client_for(&server.url, |cfg| cfg.app_secret = secret.into());
         let err = client
@@ -361,6 +430,23 @@ fn missing_app_secret_fails_fast_without_a_request() {
             .expect_err("no key");
         assert!(matches!(err, AuthForgeError::InvalidKey), "{err:?}");
         assert!(server.take_requests().is_empty());
+    }
+
+    // Then the app id and the public key, which every call needs.
+    type Configure = fn(&mut AuthForgeConfig);
+    let cases: [(&str, Configure); 2] = [
+        ("no app id", |cfg| cfg.app_id = " ".into()),
+        ("no public key", |cfg| cfg.public_key = String::new()),
+    ];
+    for (name, configure) in cases {
+        let client = client_for(&server.url, configure);
+        let err = client
+            .activate_offline("TEST-KEY0-0000-0000", Some(&path))
+            .expect_err(name);
+        assert!(matches!(err, AuthForgeError::InvalidApp), "{name}: {err:?}");
+        assert!(server.take_requests().is_empty(), "{name}: request sent");
+        assert!(!path.exists(), "{name}");
+        assert_unauthenticated(name, &client);
     }
 }
 

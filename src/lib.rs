@@ -48,9 +48,15 @@ pub enum HeartbeatMode {
 
 pub struct AuthForgeConfig {
     pub app_id: String,
-    /// Application secret. Required for online APIs (`login`, `validate_license`,
-    /// `self_ban`, `activate_offline`). Leave empty for offline-only clients
-    /// (`login_from_file`); air-gapped builds should not ship the secret.
+    /// Application secret. Optional: needed only while the app requires its
+    /// app secret (the app's Settings, General, "App secret requirement" in
+    /// the dashboard); such an app answers a request without it
+    /// `app_secret_required`. Leave it empty (the default) for an app that
+    /// does not require it, and the client sends no secret on `login`,
+    /// `validate_license`, a renewal, `self_ban` and `activate_offline`; the
+    /// build then contains nothing secret. Also leave it empty for
+    /// offline-only clients (`login_from_file`). A value that is empty or
+    /// only whitespace counts as no secret. When set, it is sent as before.
     pub app_secret: String,
     /// Trusted Ed25519 public key in base64. Use `public_keys` instead for
     /// rotation set support; `public_key` remains for the single-key
@@ -165,6 +171,14 @@ pub struct LoginResult {
 #[non_exhaustive]
 pub enum AuthForgeError {
     InvalidApp,
+    /// `app_secret_required`: the app requires its app secret and the
+    /// request sent none. Definitive: retrying cannot help until the client
+    /// is given the secret ([`AuthForgeConfig::app_secret`]) or the app's
+    /// owner stops requiring it in the dashboard (the app's Settings,
+    /// General, "App secret requirement"). [`Self::code`] is
+    /// `"app_secret_required"`; the `Display` form is the code followed by
+    /// what to change.
+    AppSecretRequired,
     InvalidKey,
     Expired,
     Revoked,
@@ -206,10 +220,14 @@ impl AuthForgeError {
     /// `"hwid_mismatch"`, ...; the `offline_activation_*` codes and unknown
     /// codes arrive as `Other(code)`) or an SDK code
     /// (`"network_error"`, `"timeout"`, `"http_error_502"`,
-    /// `"unexpected_response"`, `"offline_file_rejected"`, ...).
+    /// `"unexpected_response"`, `"offline_file_rejected"`, ...). Always the
+    /// bare code: for [`Self::AppSecretRequired`] it is
+    /// `"app_secret_required"`, and only the `Display` form carries the
+    /// longer message.
     pub fn code(&self) -> &str {
         match self {
             Self::InvalidApp => "invalid_app",
+            Self::AppSecretRequired => "app_secret_required",
             Self::InvalidKey => "invalid_key",
             Self::Expired => "expired",
             Self::Revoked => "revoked",
@@ -254,9 +272,16 @@ impl AuthForgeError {
     }
 }
 
+/// The message (`Display` form) of [`AuthForgeError::AppSecretRequired`]:
+/// the app requires its app secret and this client sent none. Final until
+/// the client is given the secret or the app's setting is changed, so the
+/// message names both.
+const APP_SECRET_REQUIRED_MESSAGE: &str = "app_secret_required: this app requires its app secret and the request sent none. Give the client the app secret, or stop requiring it in the AuthForge dashboard: the app's Settings, General, App secret requirement";
+
 impl fmt::Display for AuthForgeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::AppSecretRequired => f.write_str(APP_SECRET_REQUIRED_MESSAGE),
             Self::NetworkError(detail) | Self::Other(detail)
                 if !detail.starts_with(self.code()) =>
             {
@@ -282,6 +307,8 @@ pub const DEFINITIVE_ERROR_CODES: &[&str] = &[
     "malformed_request",
     "app_disabled",
     "invalid_app",
+    // The app requires its app secret and the client has none.
+    "app_secret_required",
     "signature_mismatch",
     // Self-serve offline activation (`activate_offline`).
     "offline_activation_disabled",
@@ -325,6 +352,15 @@ struct RuntimeConfig {
     on_failure: Option<Arc<FailureCallback>>,
     on_heartbeat_failure: Option<Arc<HeartbeatFailureCallback>>,
     session_ttl_seconds: Option<u64>,
+}
+
+impl RuntimeConfig {
+    /// The `appSecret` field of a request body: the secret as configured
+    /// when the client has one, `None` when it has none (empty or only
+    /// whitespace), so that the field is left out and never sent empty.
+    fn app_secret_field(&self) -> Option<&str> {
+        (!self.app_secret.trim().is_empty()).then_some(self.app_secret.as_str())
+    }
 }
 
 /// How the client authenticated: a server session from [`AuthForgeClient::login`]
@@ -631,7 +667,9 @@ struct SignedPayload {
 #[serde(rename_all = "camelCase")]
 struct ValidateRequest<'a> {
     app_id: &'a str,
-    app_secret: &'a str,
+    /// Left out of the body when the client has no app secret.
+    #[serde(borrow, default, skip_serializing_if = "Option::is_none")]
+    app_secret: Option<&'a str>,
     license_key: &'a str,
     hwid: &'a str,
     nonce: &'a str,
@@ -639,12 +677,14 @@ struct ValidateRequest<'a> {
     ttl_seconds: Option<u64>,
 }
 
-/// Body of `POST /auth/offline/activate`: exactly these five fields.
+/// Body of `POST /auth/offline/activate`: exactly these five fields, or
+/// the other four when the client has no app secret.
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct OfflineActivateRequest<'a> {
     app_id: &'a str,
-    app_secret: &'a str,
+    #[serde(borrow, default, skip_serializing_if = "Option::is_none")]
+    app_secret: Option<&'a str>,
     license_key: &'a str,
     hwid: &'a str,
     nonce: &'a str,
@@ -663,7 +703,9 @@ struct HeartbeatRequest<'a> {
 #[serde(rename_all = "camelCase")]
 struct SelfBanPreSessionRequest<'a> {
     app_id: &'a str,
-    app_secret: &'a str,
+    /// Left out of the body when the client has no app secret.
+    #[serde(borrow, default, skip_serializing_if = "Option::is_none")]
+    app_secret: Option<&'a str>,
     license_key: &'a str,
     hwid: &'a str,
     nonce: &'a str,
@@ -787,10 +829,7 @@ impl AuthForgeClient {
     }
 
     pub fn login(&self, license_key: &str) -> Result<LoginResult, AuthForgeError> {
-        if self.inner.cfg.app_id.trim().is_empty()
-            || self.inner.cfg.app_secret.trim().is_empty()
-            || self.inner.cfg.public_keys.is_empty()
-        {
+        if self.inner.cfg.app_id.trim().is_empty() || self.inner.cfg.public_keys.is_empty() {
             return Err(AuthForgeError::InvalidApp);
         }
         if license_key.trim().is_empty() {
@@ -826,10 +865,7 @@ impl AuthForgeClient {
         &self,
         license_key: &str,
     ) -> Result<(LoginResult, Option<String>), AuthForgeError> {
-        if self.inner.cfg.app_id.trim().is_empty()
-            || self.inner.cfg.app_secret.trim().is_empty()
-            || self.inner.cfg.public_keys.is_empty()
-        {
+        if self.inner.cfg.app_id.trim().is_empty() || self.inner.cfg.public_keys.is_empty() {
             return Err(AuthForgeError::InvalidApp);
         }
         if license_key.trim().is_empty() {
@@ -848,7 +884,8 @@ impl AuthForgeClient {
     /// unless you mean it: an IP blacklist blocks every user behind that
     /// address (an office, a school, a mobile carrier or a VPN), for every
     /// license of the app. Uses the session when there is one, otherwise a
-    /// pre-session request with `license_key` (which can never revoke).
+    /// pre-session request with `license_key` (which can never revoke, and
+    /// which carries the app secret only when the client has one).
     pub fn self_ban(
         &self,
         license_key: Option<&str>,
@@ -919,13 +956,10 @@ impl AuthForgeClient {
         let resolved_license = explicit_license
             .or(current_license)
             .ok_or_else(|| AuthForgeError::Other("missing_license_key".to_string()))?;
-        if self.inner.cfg.app_secret.trim().is_empty() {
-            return Err(AuthForgeError::InvalidApp);
-        }
         let nonce = generate_nonce()?;
         let request = SelfBanPreSessionRequest {
             app_id: &self.inner.cfg.app_id,
-            app_secret: &self.inner.cfg.app_secret,
+            app_secret: self.inner.cfg.app_secret_field(),
             license_key: &resolved_license,
             hwid: &self.inner.hwid,
             nonce: &nonce,
@@ -1157,7 +1191,9 @@ impl AuthForgeClient {
     /// HWID-bound `.authforge` file with ONE online call
     /// (`POST /auth/offline/activate`), then run from the file with no network.
     ///
-    /// Needs the app secret (unlike air-gapped builds) and the app's
+    /// An online call (unlike air-gapped builds): it sends the app secret
+    /// when the client has one, and an app that requires its app secret
+    /// refuses a call without it (`app_secret_required`). Needs the app's
     /// self-serve opt-in. A new machine costs the app owner 2 credits; the
     /// same machine activating again gets the identical file back for free.
     ///
@@ -1171,7 +1207,7 @@ impl AuthForgeClient {
     ///
     /// Errors are [`AuthForgeError`], returned only (`on_failure` is never
     /// called): `InvalidKey` for an empty key, then `InvalidApp` when the app
-    /// id, app secret or public key is missing, both without a request; the
+    /// id or the public key is missing, both without a request; the
     /// server's code otherwise (`offline_activation_disabled`,
     /// `offline_activation_requires_perpetual`,
     /// `offline_activation_requires_seats`, `offline_activation_limit_reached`
@@ -1197,21 +1233,18 @@ impl AuthForgeClient {
         license_key: &str,
         path: Option<&Path>,
     ) -> Result<bool, AuthForgeError> {
-        // Same fail-fast order in every SDK: license key, then app secret.
+        // Fail-fast order: the license key, then the app id and public key.
         if license_key.trim().is_empty() {
             return Err(AuthForgeError::InvalidKey);
         }
-        if self.inner.cfg.app_id.trim().is_empty()
-            || self.inner.cfg.app_secret.trim().is_empty()
-            || self.inner.cfg.public_keys.is_empty()
-        {
+        if self.inner.cfg.app_id.trim().is_empty() || self.inner.cfg.public_keys.is_empty() {
             return Err(AuthForgeError::InvalidApp);
         }
 
         let nonce = generate_nonce()?;
         let request = OfflineActivateRequest {
             app_id: &self.inner.cfg.app_id,
-            app_secret: &self.inner.cfg.app_secret,
+            app_secret: self.inner.cfg.app_secret_field(),
             license_key,
             hwid: &self.inner.hwid,
             nonce: &nonce,
@@ -1319,7 +1352,7 @@ impl AuthForgeClient {
         let nonce = generate_nonce()?;
         let request = ValidateRequest {
             app_id: &self.inner.cfg.app_id,
-            app_secret: &self.inner.cfg.app_secret,
+            app_secret: self.inner.cfg.app_secret_field(),
             license_key,
             hwid: &self.inner.hwid,
             nonce: &nonce,
@@ -1431,8 +1464,9 @@ impl AuthForgeClient {
     }
 
     /// One renewal (`POST /auth/renew`) for the session `generation`
-    /// identifies: a new signed session for the same license key and HWID,
-    /// checked as a login response is. A success replaces the token, the
+    /// identifies: a new signed session for the same license key and HWID
+    /// (with the app secret when the client has one), checked as a login
+    /// response is. A success replaces the token, the
     /// expiry, the lifetime, the session data and both variable maps (a map
     /// the response does not carry is gone). Returns `Ok(())` without
     /// touching state once that session was replaced.
@@ -1451,7 +1485,7 @@ impl AuthForgeClient {
         let nonce = generate_nonce()?;
         let request = ValidateRequest {
             app_id: &self.inner.cfg.app_id,
-            app_secret: &self.inner.cfg.app_secret,
+            app_secret: self.inner.cfg.app_secret_field(),
             license_key: &license_key,
             hwid: &self.inner.hwid,
             nonce: &nonce,
@@ -1976,6 +2010,9 @@ mod session_scenario_tests;
 
 #[cfg(test)]
 mod update_window_tests;
+
+#[cfg(test)]
+mod app_secret_tests;
 
 #[cfg(test)]
 mod validate_license_tests {
@@ -3150,6 +3187,7 @@ fn rate_limit_message(response: &SignedResponse) -> Option<String> {
 fn map_server_error(error: &str) -> AuthForgeError {
     match error {
         "invalid_app" => AuthForgeError::InvalidApp,
+        "app_secret_required" => AuthForgeError::AppSecretRequired,
         "app_disabled" => AuthForgeError::AppDisabled,
         "invalid_key" => AuthForgeError::InvalidKey,
         "expired" => AuthForgeError::Expired,

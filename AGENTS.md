@@ -7,9 +7,9 @@
 
 AuthForge is a license key validation service. Your app activates online: it sends a license key + hardware ID to `POST /auth/validate`, and the server checks revocation, expiry, HWID binding, and credits, then returns an Ed25519-signed session with a TTL. By default the app then runs through the **grace period**: it keeps running on the signed session with no network calls until the session (server default 24h, clamped 1h to 7d) nears its end; then the SDK continues it with one check-in, and renews it (`POST /auth/renew`, 1 credit) once it has run out (`auto_renew`, on by default). Optionally, enable **online check-ins** (`online_heartbeat: true`) to send periodic `POST /auth/heartbeat` requests, so a revocation, an expiry or a device reset takes effect at the next check-in. When the session ends or a check-in fails, `on_heartbeat_failure` (or `on_failure`) is invoked. Definitive failures (`err.is_fatal()`) have already cleared the session, and you handle them (typically exit the app); transient ones (`err.is_transient()`) keep the session and check in again next interval.
 
-There is also a **separate** mode for machines that can never reach the internet: **offline license files (`.authforge`)**. The operator mints a signed file in the AuthForge cloud; `login_from_file` verifies it locally with the app public key and the machine HWID, with zero network calls. Do not ship the App Secret in those builds (leave `app_secret` empty). Only use it when the user explicitly asks for air-gapped / offline-file licensing. The default integration is always online `login` + grace period. To collect the HWID for a bound file, write an **activation request** (`.authforge-request`) with `create_activation_request`. It is not a license, is not signed, and does not mint anything. Prefer it over printing the raw HWID.
+There is also a **separate** mode for machines that can never reach the internet: **offline license files (`.authforge`)**. The operator mints a signed file in the AuthForge cloud; `login_from_file` verifies it locally with the app public key and the machine HWID, with zero network calls. Those builds never need the App Secret (leave `app_secret` empty). Only use it when the user explicitly asks for air-gapped / offline-file licensing. The default integration is always online `login` + grace period. To collect the HWID for a bound file, write an **activation request** (`.authforge-request`) with `create_activation_request`. It is not a license, is not signed, and does not mint anything. Prefer it over printing the raw HWID.
 
-A third mode, **self-serve offline activation**, is for apps sold with a lifetime license that should then run without the network. The app calls `activate_offline(license_key, Some(path))` once: one online call (`POST /auth/offline/activate`) returns a lifetime, HWID-bound `.authforge` file, the SDK verifies it, writes it to `path` and starts an offline session. Every later launch uses `login_from_file(path)` with no network. Unlike air-gapped files (operator-minted, shipped with **no** app secret), self-serve activation is an online call and **needs the app secret**. Only use it when the user asks for self-serve / lifetime offline activation; the app must opt in in its settings, and the license must be perpetual and seat-limited.
+A third mode, **self-serve offline activation**, is for apps sold with a lifetime license that should then run without the network. The app calls `activate_offline(license_key, Some(path))` once: one online call (`POST /auth/offline/activate`) returns a lifetime, HWID-bound `.authforge` file, the SDK verifies it, writes it to `path` and starts an offline session. Every later launch uses `login_from_file(path)` with no network. Unlike air-gapped files (operator-minted, never online), self-serve activation is an online call: it sends the App Secret when the client has one, and an app that requires its app secret refuses it without (`app_secret_required`). Only use it when the user asks for self-serve / lifetime offline activation; the app must opt in in its settings, and the license must be perpetual and seat-limited.
 
 ## Billing model (so you can pick sensible intervals)
 
@@ -38,7 +38,7 @@ fn main() {
     let (license_lost, lost) = mpsc::channel::<AuthForgeError>();
     let client = AuthForgeClient::new(AuthForgeConfig {
         app_id: "YOUR_APP_ID".into(),
-        app_secret: "YOUR_APP_SECRET".into(),
+        app_secret: "YOUR_APP_SECRET".into(), // leave this line out if the app does not require the app secret
         public_key: "YOUR_PUBLIC_KEY".into(), // required: base64 Ed25519 key from the dashboard
         on_heartbeat_failure: Some(Box::new(move |err: &AuthForgeError| {
             if err.is_transient() {
@@ -94,7 +94,7 @@ To enable online check-ins, add `online_heartbeat: true` (and optionally set `he
 | Field | Type | Required | Default | Description |
 |-------|------|----------|---------|-------------|
 | `app_id` | `String` | yes | empty | Application ID |
-| `app_secret` | `String` | for online APIs | empty | Application secret. Required for `login` / `validate_license` / `self_ban` / `activate_offline`. Leave empty for `login_from_file` only; do not ship it in air-gapped binaries. |
+| `app_secret` | `String` | no | empty | Application secret. Needed only while the app requires it (dashboard: the app's Settings, General, "App secret requirement"); such an app answers a request without it `app_secret_required`. Leave it empty (the default; only whitespace counts as empty) for an app that does not require it: the client then sends no secret on `login` / `validate_license` / renewal / `self_ban` / `activate_offline`, and the build contains nothing secret. Also leave it empty for `login_from_file`-only builds. |
 | `public_key` | `String` | yes* | empty | Base64 Ed25519 public key from the dashboard. Accepts a comma-separated trust list. *Required unless `public_keys` is set; with neither, `login` returns `InvalidApp` |
 | `public_keys` | `Vec<String>` | no | empty | Rotation set; merged ahead of `public_key`. The SDK trusts a signature matching **any** entry |
 | `online_heartbeat` | `bool` | no | `false` | `true` enables online check-ins (periodic `/auth/heartbeat`). `false` (default) runs through the grace period: no request until the last fifth of the session |
@@ -127,7 +127,7 @@ For Telegram/Discord bot flows, prefer immutable IDs (`tg:<user_id>`, `discord:<
 | `validate_license(&self, license_key: &str)` | `Result<LoginResult, AuthForgeError>` | Same validate + signatures; no session/background thread; no `on_failure` on transport failure |
 | `validate_license_with_updates_until(&self, license_key: &str)` | `Result<(LoginResult, Option<String>), AuthForgeError>` | `validate_license`, with the end of the license's update window from the same signed payload beside the result; `None` when the license has none |
 | `login_from_file(&self, path_or_text: &str)` | `Result<OfflineLicense, OfflineLicenseError>` | Offline mode: verifies a `.authforge` file locally (no network), authenticates the client, never starts the background thread. Errors echoed to `on_failure` as `offline_login_failed: <code>` |
-| `activate_offline(&self, license_key: &str, path: Option<&Path>)` | `Result<(), AuthForgeError>` | Self-serve offline activation: one online call returns a lifetime `.authforge` file for this machine; verified, then written atomically to `path` (if `Some`), then an offline session starts exactly as `login_from_file`. Needs the app secret. Errors only via `Err` (never `on_failure`); on error nothing is written and session state is unchanged |
+| `activate_offline(&self, license_key: &str, path: Option<&Path>)` | `Result<(), AuthForgeError>` | Self-serve offline activation: one online call returns a lifetime `.authforge` file for this machine; verified, then written atomically to `path` (if `Some`), then an offline session starts exactly as `login_from_file`. Errors only via `Err` (never `on_failure`); on error nothing is written and session state is unchanged |
 | `verify_license_file(&self, path_or_text: &str)` | `Result<OfflineLicense, OfflineLicenseError>` | Same offline checks without changing client state |
 | `get_offline_license(&self)` | `Option<OfflineLicense>` | `jti`, `expires_at`, `hwid_policy`, … of the offline file in use |
 | `get_session_kind(&self)` | `Option<SessionKind>` | `Some(Online)`, `Some(Offline)`, or `None` when logged out |
@@ -143,23 +143,24 @@ For Telegram/Discord bot flows, prefer immutable IDs (`tg:<user_id>`, `discord:<
 
 ## Error codes the server can return
 
-Full set: invalid_app, invalid_key, expired, revoked, hwid_mismatch, no_credits, app_burn_cap_reached, blocked, rate_limited, replay_detected, app_disabled, session_expired, revoke_requires_session, bad_request, malformed_request, system_error
+Full set: invalid_app, app_secret_required, invalid_key, expired, revoked, hwid_mismatch, no_credits, app_burn_cap_reached, blocked, rate_limited, replay_detected, app_disabled, session_expired, revoke_requires_session, bad_request, malformed_request, system_error
 
 `activate_offline` only: offline_activation_disabled, offline_activation_requires_perpetual, offline_activation_requires_seats, offline_activation_limit_reached (all fatal). The SDK adds `offline_file_rejected` (fatal; the returned file failed local verification, reason in the message), `file_write_failed` (transient) and uses `unexpected_response` (transient) for a success without a file.
 
-(Maps to `AuthForgeError` variants; `bad_request` maps to `BadRequest` and `malformed_request` to `MalformedRequest`, while the `offline_activation_*` codes and unknown strings map to `AuthForgeError::Other(code)`. The enum is `#[non_exhaustive]`: a `match` on it needs a `_ =>` arm. `err.code()` returns the code string for every variant.)
+(Maps to `AuthForgeError` variants; `app_secret_required` maps to `AppSecretRequired`, `bad_request` to `BadRequest` and `malformed_request` to `MalformedRequest`, while the `offline_activation_*` codes and unknown strings map to `AuthForgeError::Other(code)`. The enum is `#[non_exhaustive]`: a `match` on it needs a `_ =>` arm. `err.code()` returns the code string for every variant.)
 
 Notes:
 - `replay_detected` comes from `/auth/validate` and `/auth/renew` (a renewal runs validate's checks), never from `/auth/heartbeat`. `rate_limited` can be returned by `/auth/validate`, `/auth/renew` (validate's limits) and `/auth/heartbeat` (heartbeat is license-limited at 6/min and has no app-layer IP limit).
 - `rate_limited` has two variants: `AuthForgeError::RateLimited` (no explanation, as an older server answers) and `AuthForgeError::RateLimitedWithDetail(message)` when the server says which limit was hit and when its one-minute window ends (`err.to_string()` is then for example `rate_limited: this license was checked more than 20 times in the last minute; retry in 37 seconds`). Test `err.code() == "rate_limited"` or match both variants, never `RateLimited` alone, and show `err.to_string()` to the user. The explanation is unsigned and for display only: do not parse it or sleep on it. The SDK's own retries (after 2 s, then 5 s) do not depend on it.
 - On check-ins, `hwid_mismatch` means this HWID is no longer bound to the license (for example after an HWID reset), and `blocked` means the HWID or IP is blacklisted or not on the app's whitelist.
 - `signature_mismatch` (`AuthForgeError::SignatureMismatch`, SDK code, fatal) means the response was not signed by a configured public key, or it is a signed `/auth/validate`, `/auth/renew` or `/auth/heartbeat` response for a different HWID or license key than this client's.
+- `app_secret_required` (`AuthForgeError::AppSecretRequired`, fatal) means the app requires its app secret and the client sent none: set `app_secret`, or the app owner stops requiring it in the dashboard (the app's Settings, General, "App secret requirement"). `err.code()` is exactly `app_secret_required`; `err.to_string()` is the code followed by what to change (`app_secret_required: this app requires its app secret and the request sent none. Give the client the app secret, or stop requiring it in the AuthForge dashboard: the app's Settings, General, App secret requirement`), and that is also what the legacy `on_failure` callback receives for a background failure. It is never retried, and a renewal answered with it ends the session. An AuthForge backend from before this setting answers a request without the secret `bad_request`.
 
 ## Background check failures
 
 | Classification | Codes | SDK behavior |
 |----------------|-------|--------------|
-| Definitive (`err.is_fatal()`) | `revoked`, `expired`, `hwid_mismatch`, `blocked`, `session_expired`, `malformed_request`, `app_disabled`, `invalid_app`, `signature_mismatch` (`authforge::DEFINITIVE_ERROR_CODES`, which also lists the `activate_offline` codes `offline_activation_disabled`, `offline_activation_requires_perpetual`, `offline_activation_requires_seats`, `offline_activation_limit_reached`, `offline_file_rejected`, and `insecure_api_base_url`) | Clears the session (as `logout()`), stops background checks, then invokes the callback |
+| Definitive (`err.is_fatal()`) | `revoked`, `expired`, `hwid_mismatch`, `blocked`, `session_expired`, `malformed_request`, `app_disabled`, `invalid_app`, `app_secret_required`, `signature_mismatch` (`authforge::DEFINITIVE_ERROR_CODES`, which also lists the `activate_offline` codes `offline_activation_disabled`, `offline_activation_requires_perpetual`, `offline_activation_requires_seats`, `offline_activation_limit_reached`, `offline_file_rejected`, and `insecure_api_base_url`) | Clears the session (as `logout()`), stops background checks, then invokes the callback |
 | Transient (`err.is_transient()`) | Everything else, including `network_error`, `timeout`, `rate_limited`, `system_error`, `no_credits`, `demo_quota_exceeded`, `app_burn_cap_reached`, `bad_request`, `invalid_key`, `http_error_N`, `invalid_json_response`, `unexpected_response` and unknown codes | Keeps the session, invokes the callback, checks again next interval; after the session's lifetime is over it renews the session (with `auto_renew`), and becomes `SessionExpired` if that fails or without `auto_renew`. In the default mode transient failures are not reported at all |
 
 A failed check-in is a server verdict only when the body is a JSON object with `"status": "failed"` and a non-empty `error`; anything else is the transient `unexpected_response`. Local session expiry (a session that ran out and could not be renewed, or ran out with `auto_renew: false`) reports `SessionExpired`, like the server's `session_expired`; `Expired` means the server returned `expired` (the license has expired). `authforge::is_transient_error_code(code)` classifies a code string.
@@ -223,7 +224,7 @@ Offline file error variants (in check order): `BadArmor`, `BadSignature`, `Unsup
 
 ### Self-serve offline activation (lifetime license, only when asked)
 
-Needs the app secret (this is an online call, unlike air-gapped files). Try the file first; activate only when there is no file or it fails:
+This is an online call, unlike air-gapped files (the build ships the App Secret only if the app requires it). Try the file first; activate only when there is no file or it fails:
 
 ```rust
 use std::path::Path;
@@ -285,7 +286,9 @@ let client = AuthForgeClient::new(AuthForgeConfig {
 
 ## Do NOT
 
-- Do not hardcode the app secret as a plain string literal in source; use environment variables or encrypted config
+- Do not add the app secret to a build whose app does not require it; leave `app_secret` empty (`Default` already does). The app ID and the public key are not secrets, and the build then contains nothing secret. Ask the user whether their app requires the app secret (dashboard: the app's Settings, General, "App secret requirement") instead of guessing
+- Do not hardcode the app secret as a plain string literal in source when the app does require it; use environment variables or encrypted config
+- Do not treat `app_secret_required` as a network blip or retry it; it is definitive: the app requires its app secret and the client has none; set `app_secret`, or the app owner stops requiring it in the dashboard
 - Do not embed the App Secret in air-gapped / `login_from_file` builds; leave `app_secret` empty (`Default` already does); verification only needs app id + public key
 - Do not omit `on_heartbeat_failure` (or `on_failure`) if you need controlled shutdown; checks run in a background thread and failures are reported through this callback. Without one, transient failures only print a stderr warning and fatal ones (including `SessionExpired`) clear the session silently; the SDK never exits the process for you
 - Do not call `std::process::exit` from the callback as the normal shutdown path: send on an `mpsc` channel so the main thread can save work and exit
@@ -296,7 +299,7 @@ let client = AuthForgeClient::new(AuthForgeConfig {
 - Do not turn `auto_renew` off to save credits: a refresh costs a tenth of a credit, and a renewal (1 credit) only happens when a session ran out; without renewal a long-running app stops at the end of its first session
 - Do not pass `true` for `self_ban`'s `blacklist_ip` by default: it blocks everyone behind that IP address for every license of the app
 - Do not reach for `login_from_file` unless the user explicitly needs air-gapped / offline-file licensing; the default is online `login` + grace period
-- Do not use `activate_offline` in air-gapped builds (it needs the app secret and the network), and do not call it on every launch: try `login_from_file` first and activate only when there is no file or it fails
+- Do not use `activate_offline` in air-gapped builds (it needs the network; air-gapped builds use operator-minted files and make no call), and do not call it on every launch: try `login_from_file` first and activate only when there is no file or it fails
 - Do not expect an online revoke to disable an offline file that is already on a customer machine; the file stays valid until its own `expires_at`; prefer short expiries and HWID-bound files
 - Do not mint or accept `hwid.mode: "any"` files casually; anyone who copies an unbound file has a working license
 - Do not call `login_from_file` with another app's public key or app id; the file is rejected with `BadSignature` / `WrongApp` by design
@@ -310,7 +313,7 @@ The HWID is `sha256("authforge-hwid-v2|" + app_id + "|" + machine_id)` (lowercas
 
 ## Session scenario vectors
 
-`session_scenario_vectors.json` is generated by `authforge-node/generate_session_scenario_vectors.mjs`; `cargo test` runs its five scenarios (`src/session_scenario_tests.rs`). Regenerating it means copying the file unmodified into all six SDK repos in the same change.
+`session_scenario_vectors.json` is generated by `authforge-node/generate_session_scenario_vectors.mjs`; `cargo test` runs its six scenarios (`src/session_scenario_tests.rs`); a scenario with `withoutAppSecret: true` gets a client with no app secret. Regenerating it means copying the file unmodified into all six SDK repos in the same change.
 
 `hwid_vectors.json` is generated by `authforge-node/generate_hwid_vectors.mjs`. Regenerating it means copying the file unmodified into all six SDK repos in the same change.
 

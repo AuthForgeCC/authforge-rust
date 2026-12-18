@@ -217,9 +217,40 @@ fn login_from_file_is_offline_and_starts_no_heartbeat() {
     assert!(!client.is_authenticated());
     assert_eq!(client.get_session_kind(), None);
     assert!(client.get_offline_license().is_none());
+}
 
+/// A client built for offline files has no app secret. An online `login`
+/// from it is no longer refused locally: the request is sent, without an
+/// `appSecret` field, and the server's answer decides.
+#[test]
+fn online_login_without_an_app_secret_is_sent_without_the_field() {
+    let vectors = load_vectors();
+    let good = case(&vectors, "good_lifetime");
+    let (base_url, body_rx) = capture_server();
+    let (client, failures) = make_client(&good, |cfg| cfg.api_base_url = base_url);
+
+    // The capture server answers `{"status":"ok"}`, which carries no signed
+    // session, so the login fails on the answer, after the request.
     let err = client.login("XXXX-XXXX-XXXX-XXXX").unwrap_err();
-    assert!(matches!(err, AuthForgeError::InvalidApp));
+    assert_eq!(err.code(), "missing_payload", "{err:?}");
+    assert!(!client.is_authenticated());
+
+    let body: Value = serde_json::from_str(
+        &body_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("one request"),
+    )
+    .expect("a JSON body");
+    let body = body.as_object().expect("a JSON object body");
+    assert!(!body.contains_key("appSecret"), "{body:?}");
+    let mut keys: Vec<&str> = body.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["appId", "hwid", "licenseKey", "nonce"]);
+    assert_eq!(body["appId"], good.app_id.as_str());
+    assert_eq!(body["licenseKey"], "XXXX-XXXX-XXXX-XXXX");
+    assert_eq!(body["hwid"], good.hwid.as_str());
+    // Only a network failure reaches `on_failure` from `login`.
+    assert!(failures.lock().unwrap().is_empty());
 }
 
 /// Minimal one-shot HTTP server that records the request body it receives

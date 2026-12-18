@@ -4,7 +4,10 @@
 //! through the test seam, `tick` running one background check
 //! synchronously, and every step's requests, login result,
 //! `is_authenticated`, variables, update window and reported failures
-//! checked.
+//! checked. A scenario whose config has `withoutAppSecret: true` gets a
+//! client with no app secret; a request's `absent` keys are checked against
+//! the keys of the JSON body as it was sent, so a key sent empty or `null`
+//! fails too.
 
 use super::session_test_server::{test_client, FakeClocks, Issuer, Reply, ScriptedServer};
 use super::*;
@@ -64,7 +67,13 @@ fn session_scenarios() {
         text(&vectors["publicKey"])
     );
     let scenarios = vectors["scenarios"].as_array().expect("scenarios");
-    assert_eq!(scenarios.len(), 5);
+    assert_eq!(scenarios.len(), 6);
+    assert!(
+        scenarios
+            .iter()
+            .any(|scenario| scenario["name"] == "no_app_secret"),
+        "the no_app_secret scenario"
+    );
     let mut update_window_steps = 0;
     for scenario in scenarios {
         update_window_steps += run_scenario(&vectors, &seed, scenario);
@@ -102,10 +111,20 @@ fn run_scenario(vectors: &Value, seed: &[u8; 32], scenario: &Value) -> usize {
     let failures = Arc::new(Mutex::new(Vec::<String>::new()));
     let recorded = Arc::clone(&failures);
     let config = &scenario["config"];
+    // `withoutAppSecret: true`: a client with no app secret (the empty
+    // string, which is also the default). Absent or false: the app's secret.
+    let without_app_secret = match config.get("withoutAppSecret") {
+        None => false,
+        Some(flag) => flag.as_bool().expect("withoutAppSecret"),
+    };
     let client = test_client(
         AuthForgeConfig {
             app_id: app_id.into(),
-            app_secret: app_secret.into(),
+            app_secret: if without_app_secret {
+                String::new()
+            } else {
+                app_secret.into()
+            },
             public_key: text(&vectors["publicKey"]).into(),
             api_base_url: server.url.clone(),
             online_heartbeat: config["onlineHeartbeat"]
@@ -223,11 +242,25 @@ fn run_scenario(vectors: &Value, seed: &[u8; 32], scenario: &Value) -> usize {
             let result = login.as_ref().expect("a login step");
             match wanted {
                 Value::Bool(true) => assert!(result.is_ok(), "{label}: {result:?}"),
-                _ => assert_eq!(
-                    result.as_ref().map_err(AuthForgeError::code).err(),
-                    Some(text(&wanted["error"])),
-                    "{label}: login"
-                ),
+                _ => {
+                    assert_eq!(
+                        result.as_ref().map_err(AuthForgeError::code).err(),
+                        Some(text(&wanted["error"])),
+                        "{label}: login"
+                    );
+                    // With `message`: the failure's text contains it, unchanged.
+                    if let Some(message) = wanted.get("message") {
+                        let reported = result
+                            .as_ref()
+                            .map_err(ToString::to_string)
+                            .err()
+                            .unwrap_or_default();
+                        assert!(
+                            reported.contains(text(message)),
+                            "{label}: login message {reported:?}"
+                        );
+                    }
+                }
             }
         }
         if let Some(wanted) = expect.get("authenticated") {
