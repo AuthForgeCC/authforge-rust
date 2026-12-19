@@ -85,7 +85,6 @@ fn main() {
     let (license_lost, lost) = mpsc::channel::<AuthForgeError>();
     let client = AuthForgeClient::new(AuthForgeConfig {
         app_id: "your-app-id".into(),
-        app_secret: "your-app-secret".into(), // leave this line out if your app does not require the app secret
         public_key: "your-public-key".into(),
         on_heartbeat_failure: Some(Box::new(move |err: &AuthForgeError| {
             if err.is_fatal() {
@@ -111,6 +110,8 @@ fn main() {
     std::process::exit(1);
 }
 ```
+
+If your app requires its app secret, add `app_secret: "your-app-secret".into()`: see [Without the app secret](#without-the-app-secret).
 
 To enable online check-ins instead, add `online_heartbeat: true` (and optionally tune `heartbeat_interval`).
 
@@ -287,8 +288,8 @@ File format (version 1): PEM-style armor with informational headers, a base64 JS
 
 Each app has a setting in the AuthForge dashboard, under the app's Settings, General, "App secret requirement":
 
-- **The app requires its app secret** (every app until its owner changes the setting): set `app_secret`. A request without it is answered `app_secret_required`.
-- **The app does not require it**: leave `app_secret` empty. The client then sends no secret on `login()`, `validate_license()`, a renewal, `self_ban()` and `activate_offline()`, and the build contains nothing secret: the app ID and the public key are not secrets. The server admits a request once its license key is found to be one of the app's, and the SDK checks every answer with the public key as before.
+- **The app requires its app secret** (an app created while new apps still required it, until its owner changes the setting; or an app whose owner chose to require it): set `app_secret`. A request without it is answered `app_secret_required`.
+- **The app does not require it** (every new app): leave `app_secret` empty. The client then sends no secret on `login()`, `validate_license()`, a renewal, `self_ban()` and `activate_offline()`, and the build contains nothing secret: the app ID and the public key are not secrets. The server admits a request once its license key is found to be one of the app's, and the SDK checks every answer with the public key as before.
 
 ```rust
 let client = AuthForgeClient::new(AuthForgeConfig {
@@ -314,7 +315,6 @@ use authforge::{AuthForgeClient, AuthForgeConfig};
 
 let client = AuthForgeClient::new(AuthForgeConfig {
     app_id: "YOUR_APP_ID".into(),
-    app_secret: "YOUR_APP_SECRET".into(), // leave this line out if your app does not require the app secret
     public_key: "YOUR_PUBLIC_KEY".into(),
     ..Default::default()
 });
@@ -344,6 +344,8 @@ if !ready {
 }
 // Run the app. No network calls, no background thread.
 ```
+
+If your app requires its app secret, add `app_secret: "YOUR_APP_SECRET".into()`: see [Without the app secret](#without-the-app-secret).
 
 What `activate_offline` does:
 

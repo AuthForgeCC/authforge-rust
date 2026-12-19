@@ -38,7 +38,6 @@ fn main() {
     let (license_lost, lost) = mpsc::channel::<AuthForgeError>();
     let client = AuthForgeClient::new(AuthForgeConfig {
         app_id: "YOUR_APP_ID".into(),
-        app_secret: "YOUR_APP_SECRET".into(), // leave this line out if the app does not require the app secret
         public_key: "YOUR_PUBLIC_KEY".into(), // required: base64 Ed25519 key from the dashboard
         on_heartbeat_failure: Some(Box::new(move |err: &AuthForgeError| {
             if err.is_transient() {
@@ -86,6 +85,8 @@ fn run_app(lost: &mpsc::Receiver<AuthForgeError>) -> bool {
     }
 }
 ```
+
+If the app requires its app secret, add `app_secret: "YOUR_APP_SECRET".into()`. A new app does not require it; ask the user if unsure.
 
 To enable online check-ins, add `online_heartbeat: true` (and optionally set `heartbeat_interval`).
 
@@ -286,7 +287,7 @@ let client = AuthForgeClient::new(AuthForgeConfig {
 
 ## Do NOT
 
-- Do not add the app secret to a build whose app does not require it; leave `app_secret` empty (`Default` already does). The app ID and the public key are not secrets, and the build then contains nothing secret. Ask the user whether their app requires the app secret (dashboard: the app's Settings, General, "App secret requirement") instead of guessing
+- Do not add the app secret to a build whose app does not require it; leave `app_secret` empty (`Default` already does). The app ID and the public key are not secrets, and the build then contains nothing secret. Ask the user whether their app requires the app secret (a new app does not; dashboard: the app's Settings, General, "App secret requirement") instead of guessing
 - Do not hardcode the app secret as a plain string literal in source when the app does require it; use environment variables or encrypted config
 - Do not treat `app_secret_required` as a network blip or retry it; it is definitive: the app requires its app secret and the client has none; set `app_secret`, or the app owner stops requiring it in the dashboard
 - Do not embed the App Secret in air-gapped / `login_from_file` builds; leave `app_secret` empty (`Default` already does); verification only needs app id + public key
