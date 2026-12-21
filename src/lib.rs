@@ -854,10 +854,11 @@ impl AuthForgeClient {
     ///
     /// It is sent with [`Self::login`], [`Self::validate_license`], a renewal
     /// and [`Self::activate_offline`] and recorded in the app's auth log;
-    /// AuthForge decides nothing from it. Up to 64 characters: letters,
-    /// digits, spaces and `. _ + - ( )`; the server ignores a value of
-    /// another form. Without this call, or with an empty text, nothing is
-    /// sent.
+    /// AuthForge decides nothing from it. Up to 64 characters: ASCII
+    /// letters, digits, spaces and `. _ + - ( )`, starting with a letter or a
+    /// digit; the server ignores a value of another form. Without this call,
+    /// or with an empty text, nothing is sent. Clones of a client share the
+    /// value, as they share everything else.
     ///
     /// It is a method because a new field in [`AuthForgeConfig`] would break
     /// code that lists every field.
