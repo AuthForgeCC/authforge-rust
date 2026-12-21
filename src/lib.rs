@@ -490,6 +490,8 @@ fn interval_warning(heartbeat_interval: u64, session_ttl_seconds: Option<u64>) -
 
 struct ClientInner {
     cfg: RuntimeConfig,
+    /// The app's own version ([`AuthForgeClient::with_app_version`]).
+    app_version: Mutex<Option<String>>,
     hwid: String,
     hwid_source: &'static str,
     state: Arc<Mutex<SessionState>>,
@@ -511,6 +513,13 @@ struct ClientInner {
 }
 
 impl ClientInner {
+    fn app_version(&self) -> Option<String> {
+        self.app_version
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
     /// Seconds left in the online session. The time passed since it was
     /// received is the larger reading of the two clocks: setting the wall
     /// clock back does not stretch the session (the monotonic clock keeps
@@ -675,10 +684,14 @@ struct ValidateRequest<'a> {
     nonce: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     ttl_seconds: Option<u64>,
+    /// Left out of the body when the app did not give its version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    app_version: Option<String>,
 }
 
-/// Body of `POST /auth/offline/activate`: exactly these five fields, or
-/// the other four when the client has no app secret.
+/// Body of `POST /auth/offline/activate`: these fields, without the app
+/// secret when the client has none and without the version when the app did
+/// not give one.
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct OfflineActivateRequest<'a> {
@@ -688,6 +701,8 @@ struct OfflineActivateRequest<'a> {
     license_key: &'a str,
     hwid: &'a str,
     nonce: &'a str,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    app_version: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -796,6 +811,7 @@ impl AuthForgeClient {
 
         let inner = ClientInner {
             cfg: runtime_cfg,
+            app_version: Mutex::new(None),
             hwid,
             hwid_source,
             state: Arc::new(Mutex::new(SessionState {
@@ -826,6 +842,35 @@ impl AuthForgeClient {
             inner: Arc::new(inner),
             worker: false,
         }
+    }
+
+    /// Gives the client the version of your own app, for example `2.4.1`:
+    ///
+    /// ```no_run
+    /// # use authforge::{AuthForgeClient, AuthForgeConfig};
+    /// # let config = AuthForgeConfig::default();
+    /// let client = AuthForgeClient::new(config).with_app_version(env!("CARGO_PKG_VERSION"));
+    /// ```
+    ///
+    /// It is sent with [`Self::login`], [`Self::validate_license`], a renewal
+    /// and [`Self::activate_offline`] and recorded in the app's auth log;
+    /// AuthForge decides nothing from it. Up to 64 characters: letters,
+    /// digits, spaces and `. _ + - ( )`; the server ignores a value of
+    /// another form. Without this call, or with an empty text, nothing is
+    /// sent.
+    ///
+    /// It is a method because a new field in [`AuthForgeConfig`] would break
+    /// code that lists every field.
+    #[must_use]
+    pub fn with_app_version(self, version: impl AsRef<str>) -> Self {
+        let version = version.as_ref().trim();
+        *self
+            .inner
+            .app_version
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) =
+            (!version.is_empty()).then(|| version.to_string());
+        self
     }
 
     pub fn login(&self, license_key: &str) -> Result<LoginResult, AuthForgeError> {
@@ -1248,6 +1293,7 @@ impl AuthForgeClient {
             license_key,
             hwid: &self.inner.hwid,
             nonce: &nonce,
+            app_version: self.inner.app_version(),
         };
         // Errors are reported only through the return value: no `on_failure`,
         // not even for network failures.
@@ -1357,6 +1403,7 @@ impl AuthForgeClient {
             hwid: &self.inner.hwid,
             nonce: &nonce,
             ttl_seconds: self.inner.cfg.session_ttl_seconds,
+            app_version: self.inner.app_version(),
         };
 
         let (response, used_nonce) = self.post_json(
@@ -1490,6 +1537,7 @@ impl AuthForgeClient {
             hwid: &self.inner.hwid,
             nonce: &nonce,
             ttl_seconds: self.inner.cfg.session_ttl_seconds,
+            app_version: self.inner.app_version(),
         };
         let (response, used_nonce) = self.post_json(
             "/auth/renew",

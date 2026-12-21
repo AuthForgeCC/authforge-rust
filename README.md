@@ -135,6 +135,8 @@ To enable online check-ins instead, add `online_heartbeat: true` (and optionally
 | `session_ttl_seconds` | `Option<u64>` | `None` (server default: 86400) | Requested grace period duration in seconds. Server clamps to `[3600, 604800]` (1h to 7d); preserved across check-in refreshes and sent with renewals. |
 | `hwid_override` | `Option<String>` | `None` | Optional custom hardware/subject identifier. When set to `Some(non-empty)`, the SDK sends it verbatim instead of deriving the HWID from the OS machine id, and `hwid_source()` returns `"override"`. |
 
+`AuthForgeClient::new(config).with_app_version("2.4.1")` gives the client the version of your own app (`env!("CARGO_PKG_VERSION")` is the one in your `Cargo.toml`). It is sent with `login()`, `validate_license()`, a renewal and `activate_offline()`, and it is recorded in your app's auth log; AuthForge decides nothing from it. Up to 64 characters: letters, digits, spaces and `. _ + - ( )`; the server ignores a value of another form. Without the call nothing is sent. It is a method because a new config field would break code that lists every field.
+
 `client.hwid_source()` says where the HWID came from: `"machine-id"`, `"legacy"` (a fallback, see [Hardware ID](#hardware-id)) or `"override"`.
 
 ### Identity-based binding example (Telegram/Discord)
@@ -183,7 +185,7 @@ Either way, the session continues only while the app can reach AuthForge from ti
 | The session has run out (a long sleep, offline near its end), or a check-in is answered `session_expired` | `POST /auth/renew` | 1 credit, as a login |
 | Online check-ins | `POST /auth/heartbeat` on every interval, as before | 10 check-ins = 1 credit |
 
-- A renewal sends what `login()` sends (license key, HWID, a fresh nonce, `session_ttl_seconds`, and the app secret when the client has one), never takes a new seat, and is checked as a login response is (signature, nonce, HWID and license key). It replaces the session and both variable maps: a variable map the renewal does not carry is gone afterwards. A check-in keeps the variables it does not resend.
+- A renewal sends what `login()` sends (license key, HWID, a fresh nonce, `session_ttl_seconds`, the app version when set, and the app secret when the client has one), never takes a new seat, and is checked as a login response is (signature, nonce, HWID and license key). It replaces the session and both variable maps: a variable map the renewal does not carry is gone afterwards. A check-in keeps the variables it does not resend.
 - A device whose seat was reset loses its session at the renewal (`hwid_mismatch`); a revoked or expired license ends it with `revoked` or `expired`. Only `login()` can take a free seat again.
 - In the default mode a failed refresh or renewal is not reported while the session lasts: the next check tries again. A definitive answer ends the session and is reported. When the session has run out and its renewal fails, the session ends with `SessionExpired`.
 - With online check-ins a transient renewal failure is reported like a transient check-in failure.
@@ -350,7 +352,7 @@ If your app requires its app secret, add `app_secret: "YOUR_APP_SECRET".into()`:
 What `activate_offline` does:
 
 - Fails fast without a request: `InvalidKey` for an empty key, then `InvalidApp` when the app id or the public key is missing.
-- Posts `appId`, `licenseKey`, the same HWID `login()` sends, and a fresh nonce (and `appSecret` when the client has one), with the same retry policy as `login()`.
+- Posts `appId`, `licenseKey`, the same HWID `login()` sends, and a fresh nonce (and `appSecret` when the client has one, and `appVersion` when the app gave one), with the same retry policy as `login()`.
 - Verifies the returned file with your public key(s), app id and this machine's HWID **before** writing anything. A file that fails is refused with `offline_file_rejected: <reason>` (`bad_signature`, `wrong_app`, `hwid_mismatch`, ...).
 - With `Some(path)`, writes the file byte-for-byte and atomically (temp file + rename), creating parent directories. A failed write is `file_write_failed` (transient). With `None`, nothing is written.
 - On success the client is authenticated exactly as after `login_from_file` (`SessionKind::Offline`, variables, `get_offline_license()`, no background thread). On any error, nothing is written, an existing file at `path` is untouched, the session state is unchanged, and `on_failure` is not called.

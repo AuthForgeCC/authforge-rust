@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **`AuthForgeClient::with_app_version()`**: gives the client the version of your own app, for example `2.4.1`: `AuthForgeClient::new(config).with_app_version(env!("CARGO_PKG_VERSION"))`. It is sent as `appVersion` with `login()`, `validate_license()`, a renewal and `activate_offline()`, and AuthForge records it in the app's auth log and decides nothing from it. Up to 64 characters: letters, digits, spaces and `. _ + - ( )`; the server ignores a value of another form. It is a method and not a field of `AuthForgeConfig`, so a config that lists every field still compiles. An app that does not use it sends exactly what it sent before.
+
 ## 3.1.0
 
 ### Added

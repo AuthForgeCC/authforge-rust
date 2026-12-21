@@ -189,9 +189,21 @@ fn sorted_with<'a>(keys: &[&'a str], extra: &[&'a str]) -> Vec<&'a str> {
 /// `validate_license`, a renewal, `self_ban` before a session and
 /// `activate_offline`.
 fn five_requests(app_secret: Option<&str>, ttl_seconds: Option<u64>) -> Vec<Request> {
-    let session = Session::start(app_secret, |config| {
+    five_requests_with(app_secret, ttl_seconds, None)
+}
+
+/// [`five_requests`] of a client that was given `app_version`.
+fn five_requests_with(
+    app_secret: Option<&str>,
+    ttl_seconds: Option<u64>,
+    app_version: Option<&str>,
+) -> Vec<Request> {
+    let mut session = Session::start(app_secret, |config| {
         config.session_ttl_seconds = ttl_seconds;
     });
+    if let Some(version) = app_version {
+        session.client = session.client.with_app_version(version);
+    }
     session.server.script(vec![Reply::success(3600)]);
     session.client.login(LICENSE_KEY).expect("login");
     session.server.script(vec![Reply::success(3600)]);
@@ -327,6 +339,66 @@ fn with_a_secret_the_five_requests_carry_it_as_before() {
     }
 }
 
+#[test]
+fn the_app_version_is_sent_with_login_validate_renewal_and_activation() {
+    for ttl_seconds in [None, Some(7_200)] {
+        let requests = five_requests_with(
+            Some(APP_SECRET),
+            ttl_seconds,
+            Some("  2.4.1-beta.2+build.7 "),
+        );
+        for index in [0, 1, 2, 4] {
+            let request = &requests[index];
+            assert_eq!(
+                request.body["appVersion"], "2.4.1-beta.2+build.7",
+                "{}",
+                request.path
+            );
+            // The activation has never carried `ttlSeconds`.
+            let extra: &[&str] = match ttl_seconds {
+                Some(_) if index != 4 => &["appSecret", "appVersion", "ttlSeconds"],
+                _ => &["appSecret", "appVersion"],
+            };
+            assert_eq!(
+                body_keys(request),
+                sorted_with(&VALIDATE_KEYS, extra),
+                "{}",
+                request.path
+            );
+        }
+        // A self-ban does not carry it.
+        assert_eq!(
+            body_keys(&requests[3]),
+            sorted_with(&SELF_BAN_KEYS, &["appSecret"])
+        );
+    }
+}
+
+#[test]
+fn a_blank_app_version_sends_no_field_and_a_check_in_never_carries_it() {
+    for version in ["", "  \t"] {
+        for request in five_requests_with(None, None, Some(version)) {
+            assert!(
+                !body_keys(&request).contains(&"appVersion"),
+                "{}",
+                request.path
+            );
+        }
+    }
+    let mut session = Session::start(None, |config| config.online_heartbeat = true);
+    session.client = session.client.with_app_version("2.4.1");
+    session.server.script(vec![Reply::success(3600)]);
+    session.client.login(LICENSE_KEY).expect("login");
+    assert_eq!(session.requests()[0].body["appVersion"], "2.4.1");
+    let (keep_checking, requests) = session.tick(vec![Reply::success(3600)]);
+    assert!(keep_checking);
+    assert_eq!(paths(&requests), ["/auth/heartbeat"]);
+    assert_eq!(
+        body_keys(&requests[0]),
+        ["appId", "hwid", "nonce", "sessionToken"]
+    );
+}
+
 /// The bodies as `post_json` serialises them (through `serde_json::Value`,
 /// which orders the keys): with a secret, the text sent before the secret
 /// became optional, key for key and in the same order; without, the same
@@ -343,6 +415,7 @@ fn the_serialised_bodies_differ_only_in_the_app_secret_member() {
             hwid: "h",
             nonce: "n",
             ttl_seconds: None,
+            app_version: None,
         })
         .expect("serialise")
     };
@@ -362,6 +435,7 @@ fn the_serialised_bodies_differ_only_in_the_app_secret_member() {
             license_key: "k",
             hwid: "h",
             nonce: "n",
+            app_version: None,
         })
         .expect("serialise")
     };
