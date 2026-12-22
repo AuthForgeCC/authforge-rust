@@ -8,7 +8,8 @@ use std::collections::HashSet;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::{fs, io};
+use std::time::Duration;
+use std::{fs, io, thread};
 
 /// A message the app's owner wrote in the AuthForge dashboard, as the server
 /// signed it. `title` and `body` are plain text, whatever they look like:
@@ -227,7 +228,7 @@ impl AuthForgeClient {
         for message in &pending {
             let mut remember = state_path.as_deref().filter(|_| message.show_once);
             if let Some(path) = remember {
-                match read_message_state(path) {
+                match self.try_message_state(|| read_message_state(path)) {
                     Ok(shown) if shown.contains(&message.id) => continue,
                     Ok(_) => {}
                     Err(err) => {
@@ -241,11 +242,28 @@ impl AuthForgeClient {
                 continue;
             }
             if let Some(path) = remember {
-                if let Err(err) = record_shown_message(path, &message.id) {
+                let recorded = self.try_message_state(|| record_shown_message(path, &message.id));
+                if let Err(err) = recorded {
                     self.warn_message_state(path, &err);
                 }
             }
         }
+    }
+
+    /// Reads or writes the state file. Windows can refuse access to a file
+    /// that another copy of the app is replacing, so a failure is tried again
+    /// for a tenth of a second; no longer once the file was reported unusable.
+    pub(crate) fn try_message_state<T>(&self, action: impl Fn() -> io::Result<T>) -> io::Result<T> {
+        let tries = if self.messages().state_warned { 0 } else { 4 };
+        for _ in 0..tries {
+            match action() {
+                Err(err) if err.kind() != io::ErrorKind::InvalidData => {
+                    thread::sleep(Duration::from_millis(25));
+                }
+                result => return result,
+            }
+        }
+        action()
     }
 
     /// Says once that show-once messages cannot be remembered.
@@ -318,15 +336,19 @@ fn read_message_state(path: &Path) -> io::Result<Vec<String>> {
         .collect())
 }
 
-/// Adds an id to the message state file. It is read again first, because
-/// another client or another copy of the app may have written to it, and
-/// replaced with one rename.
+/// Adds an id to the message state file. It is read again before and after,
+/// because another client or another copy of the app may be writing to it too.
 fn record_shown_message(path: &Path, id: &str) -> io::Result<()> {
     let _one_writer = MESSAGE_STATE.lock().unwrap_or_else(PoisonError::into_inner);
-    let mut shown = read_message_state(path)?;
-    shown.retain(|entry| entry != id);
-    shown.push(id.to_string());
-    shown.drain(..shown.len().saturating_sub(MESSAGE_STATE_LIMIT));
-    let state = serde_json::json!({ "shownMessages": shown });
-    offline::write_file_atomic(path, format!("{state}\n").as_bytes())
+    for _ in 0..3 {
+        let mut shown = read_message_state(path)?;
+        if shown.iter().any(|entry| entry == id) {
+            break;
+        }
+        shown.push(id.to_string());
+        shown.drain(..shown.len().saturating_sub(MESSAGE_STATE_LIMIT));
+        let state = serde_json::json!({ "shownMessages": shown });
+        offline::write_file_atomic(path, format!("{state}\n").as_bytes())?;
+    }
+    Ok(())
 }

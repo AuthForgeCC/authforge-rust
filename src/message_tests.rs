@@ -6,7 +6,7 @@ use super::session_test_server::{iso, test_client, FakeClocks, Issuer, Reply, Sc
 use super::*;
 use ed25519_dalek::SigningKey;
 use serde_json::json;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicU32;
 use std::{env, fs};
@@ -181,6 +181,16 @@ fn message_vectors() {
             session.clocks.advance(passed, passed);
         }
         let expect = &case["expect"];
+        let source = if case["surface"] == "check-in" {
+            login
+        } else {
+            case
+        };
+        assert_eq!(
+            *session.received.lock().expect("received"),
+            sent_ids(&source["expect"]),
+            "{id}"
+        );
         let current: Vec<&Value> = expect["appMessages"]
             .as_array()
             .expect("messages")
@@ -202,6 +212,34 @@ fn message_vectors() {
             "{id}"
         );
     }
+}
+
+/// The ids of a case's messages.
+fn sent_ids(expect: &Value) -> Vec<String> {
+    let messages = expect["appMessages"].as_array().expect("messages");
+    messages
+        .iter()
+        .map(|message| message["id"].as_str().expect("id").to_string())
+        .collect()
+}
+
+#[test]
+fn messages_of_an_activated_file_are_delivered() {
+    let vectors = vectors();
+    let case = vector_case(&vectors, "offline_file_with_messages");
+    let session = VectorSession::start(&vectors);
+    session.server.script(vec![Reply::Raw {
+        status: 201,
+        body: json!({ "status": "success", "file": case["file"] }).to_string(),
+    }]);
+    session
+        .client
+        .activate_offline(VECTOR_KEY, None)
+        .expect("activation");
+    assert_eq!(
+        *session.received.lock().expect("received"),
+        sent_ids(&case["expect"])
+    );
 }
 
 #[test]
@@ -494,6 +532,28 @@ fn a_file_that_is_not_the_sdks_is_never_overwritten() {
         );
     }
     assert!(take_warnings().is_empty());
+}
+
+#[test]
+fn a_state_file_another_copy_is_writing_is_tried_again() {
+    let app = App::new(None);
+    for (kind, errors, tries) in [
+        (io::ErrorKind::PermissionDenied, 4, 5),
+        (io::ErrorKind::PermissionDenied, 9, 5),
+        (io::ErrorKind::InvalidData, 9, 1),
+    ] {
+        let client = app.start();
+        let calls = Cell::new(0);
+        let result = client.try_message_state(|| {
+            calls.set(calls.get() + 1);
+            if calls.get() <= errors {
+                return Err(io::Error::from(kind));
+            }
+            Ok("read")
+        });
+        assert_eq!(calls.get(), tries);
+        assert_eq!(result.ok(), (errors < tries).then_some("read"));
+    }
 }
 
 #[test]
