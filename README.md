@@ -30,6 +30,7 @@ Everything in this list ships in `src/lib.rs` today:
 - **Grace period duration control** (`session_ttl_seconds`) with server-side clamping to `[3600, 604800]` (1h to 7d).
 - **App variables / license variables** for feature flags and tiered licensing.
 - **Update windows**: `get_updates_until()` reports the signed end of the license's update window, for apps that charge for major upgrades or sell a year of updates (see [Update windows](#update-windows)).
+- **Remote messages and the minimum version**: `with_on_message` and `get_app_messages()` hand your app the messages you write in the dashboard, and `is_update_required()` says when a copy is older than the oldest version you support (see [Remote messages](#remote-messages-and-the-minimum-version)).
 - **Automatic retries**: once (after 2 s) when a request got no HTTP response, and up to twice (2 s, then 5 s) after a rate limit. Every attempt carries a fresh nonce.
 - **SDK identification**: every request to the AuthForge API carries the header `X-AuthForge-SDK: authforge-rust/<crate version>`.
 - **Returns `Result` instead of exiting**: unlike the Python/Node/C#/C++ SDKs, the Rust SDK never exits the process; `login`/`validate_license` return `Result` and background failures are reported through `on_heartbeat_failure` (typed) or `on_failure` (see [Background check failures](#background-check-failures)).
@@ -423,6 +424,32 @@ if let Some(updates_until) = client.get_updates_until() {
 - In an offline file it is the value at the time the file was made (`OfflineLicense::updates_until()` on the license `login_from_file`, `verify_license_file` and `get_offline_license` return; also `get_updates_until()`). A later renewal reaches that machine only with a new file.
 - `None` means the license has no window, not that it has ended. The usual reading is "no limit".
 
+## Remote messages and the minimum version
+
+Write a message to everyone who runs your app, and set the oldest version you still support, in the dashboard (the app's Settings, Messages) or with the Developer API. The app gets both in the signed answer, so nobody on the way can change them. The SDK only reports them: it shows nothing, blocks nothing and never opens a link. More on [Remote messages](https://docs.authforge.cc/features/remote-messages).
+
+```rust
+let client = AuthForgeClient::new(config)
+    .with_app_version(env!("CARGO_PKG_VERSION"))
+    .with_message_state_path(data_dir.join("authforge-messages.json")) // your app's per-user data folder
+    .with_on_message(|message| {
+        // Called from a background thread too: hand it to your UI thread.
+        println!("{}: {}\n{}", message.severity, message.title, message.body);
+    });
+
+if client.login(license_key).is_ok() && client.is_update_required() == Some(true) {
+    let version = client.get_min_app_version().unwrap_or_default();
+    println!("Please update to {version} or newer.");
+}
+```
+
+- **Show the text as plain text.** `title` and `body` are text, whatever they look like. Never render them as HTML or Markdown.
+- `with_on_message` receives each message once per client: during `login`, `login_from_file` and `activate_offline`, before they return, and from the background check that brings a new one. With `online_heartbeat: true` that is within one check-in interval. Editing a message does not deliver it again. If the callback panics, the SDK writes one line to stderr and goes on; a show-once message is then delivered again at the next start.
+- **Show once.** A message marked **Show once** is delivered once on each computer when you use `with_message_state_path`. The SDK creates that file and keeps the ids of the delivered messages in it, and nothing else. It never overwrites a file it did not write. Without `with_message_state_path` the SDK writes no file, and such a message is delivered once per start.
+- `get_app_messages()` lists the current messages, the delivered ones included, for example for a news page in your app. A message is left out once its end has passed.
+- `is_update_required()` compares `with_app_version` with `get_min_app_version()`, and `is_update_available()` with `get_latest_app_version()`: `Some(true)` when your app is older, `Some(false)` when it is not, or when you set no such version. The answer is `None` without a session, or when you set one but the version your app gives is missing or is not one to four whole numbers joined by dots (`2.4.1` can be compared, `2.4.1-beta` cannot).
+- `validate_license` delivers no message. An offline file holds the messages and versions from when it was made.
+
 ## Migrating from HeartbeatMode
 
 `AuthForgeConfig.heartbeat_mode` and the `HeartbeatMode` enum are deprecated. The old field still works but emits deprecation warnings. If both fields are set, either one enables online check-ins: `HeartbeatMode::Server` is not overridden by `online_heartbeat: false`.
@@ -477,6 +504,10 @@ With online check-ins, a desktop app running 6h/day at a 15-minute interval burn
 - `get_app_variables(&self) -> Option<std::collections::HashMap<String, serde_json::Value>>`
 - `get_license_variables(&self) -> Option<std::collections::HashMap<String, serde_json::Value>>`
 - `get_updates_until(&self) -> Option<String>`: end of the license's update window (ISO 8601) from the latest signed payload or the offline file; `None` when the license has none or there is no session. Informational: see [Update windows](#update-windows)
+- `with_on_message(self, on_message: impl Fn(&AppMessage) + Send + Sync + 'static) -> Self` and `with_message_state_path(self, path: impl Into<PathBuf>) -> Self`: call them on the new client, before `login`. See [Remote messages](#remote-messages-and-the-minimum-version)
+- `get_app_messages(&self) -> Vec<AppMessage>`: the current messages of the app's owner, delivered ones included
+- `get_min_app_version(&self) -> Option<String>` and `get_latest_app_version(&self) -> Option<String>`: the oldest version of the app still supported and the newest one, as its owner set them
+- `is_update_required(&self) -> Option<bool>` and `is_update_available(&self) -> Option<bool>`: whether the version given with `with_app_version` is older than each; `None` when the SDK cannot tell. Only reported
 
 Functions exported from the crate root, usable without a client:
 

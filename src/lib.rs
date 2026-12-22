@@ -15,8 +15,10 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use ureq::{Agent, Error as UreqError};
 
+mod messages;
 mod offline;
 
+pub use messages::{AppMessage, MessageCallback};
 pub use offline::{
     format_activation_request, parse_iso8601_ms, parse_license_file, verify_license_file,
     ActivationRequestOptions, OfflineHwidPolicy, OfflineLicense, OfflineLicenseError,
@@ -447,12 +449,16 @@ fn session_lifetime(payload: &SignedPayload, wall_now: f64) -> f64 {
             end = end.min(ms as f64 / 1000.0);
         }
     }
-    let issued = match payload.other.get("timestamp") {
+    end - signed_at(payload.other.get("timestamp")).unwrap_or(wall_now)
+}
+
+/// A signed `timestamp` (an ISO 8601 time or Unix seconds) in Unix seconds.
+fn signed_at(timestamp: Option<&Value>) -> Option<f64> {
+    match timestamp {
         Some(Value::String(text)) => parse_iso8601_ms(text).map(|ms| ms as f64 / 1000.0),
         Some(Value::Number(seconds)) => seconds.as_f64(),
         _ => None,
-    };
-    end - issued.unwrap_or(wall_now)
+    }
 }
 
 /// The wall clock as Unix seconds (negative before 1970).
@@ -492,6 +498,7 @@ struct ClientInner {
     cfg: RuntimeConfig,
     /// The app's own version ([`AuthForgeClient::with_app_version`]).
     app_version: Mutex<Option<String>>,
+    messages: Mutex<messages::Messages>,
     hwid: String,
     hwid_source: &'static str,
     state: Arc<Mutex<SessionState>>,
@@ -812,6 +819,7 @@ impl AuthForgeClient {
         let inner = ClientInner {
             cfg: runtime_cfg,
             app_version: Mutex::new(None),
+            messages: Mutex::default(),
             hwid,
             hwid_source,
             state: Arc::new(Mutex::new(SessionState {
@@ -884,6 +892,7 @@ impl AuthForgeClient {
 
         let result = self.validate_once(license_key)?;
         self.start_heartbeat_thread();
+        self.deliver_messages();
         Ok(result)
     }
 
@@ -1211,6 +1220,7 @@ impl AuthForgeClient {
                 self.notify_failure(&format!("offline_login_failed: {}", err.code()));
             })?;
         self.apply_offline_license(&lic);
+        self.deliver_messages();
         Ok(lic)
     }
 
@@ -1269,8 +1279,9 @@ impl AuthForgeClient {
         license_key: &str,
         path: Option<&Path>,
     ) -> Result<(), AuthForgeError> {
-        self.activate_offline_inner(license_key, path)
-            .map(|_replay| ())
+        self.activate_offline_inner(license_key, path)?;
+        self.deliver_messages();
+        Ok(())
     }
 
     /// [`Self::activate_offline`], returning the server's `replay` flag.
@@ -1870,7 +1881,12 @@ impl AuthForgeClient {
             self.default_mode_check(generation)
         };
         let failure = match result {
-            Ok(()) => return !self.is_stale_heartbeat(generation),
+            Ok(()) => {
+                if !self.is_stale_heartbeat(generation) {
+                    self.deliver_messages();
+                }
+                return !self.is_stale_heartbeat(generation);
+            }
             Err(err) => err,
         };
         if self.is_stale_heartbeat(generation) {
@@ -2062,6 +2078,9 @@ mod update_window_tests;
 
 #[cfg(test)]
 mod app_secret_tests;
+
+#[cfg(test)]
+mod message_tests;
 
 #[cfg(test)]
 mod validate_license_tests {
