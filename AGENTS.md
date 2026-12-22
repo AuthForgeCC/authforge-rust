@@ -126,7 +126,7 @@ For Telegram/Discord bot flows, prefer immutable IDs (`tg:<user_id>`, `discord:<
 |--------|---------|-------------|
 | `with_app_version(self, version: impl AsRef<str>)` | `Self` | The version of your own app, for example `2.4.1`. Sent with `login()`, `validate_license()`, a renewal and `activate_offline()`, and recorded in your app's auth log; AuthForge decides nothing from it. Up to 64 characters: ASCII letters, digits, spaces and `. _ + - ( )`, starting with a letter or a digit; the server ignores a value of another form. Without it nothing is sent. Call it on the new client: `AuthForgeClient::new(config).with_app_version(env!("CARGO_PKG_VERSION"))` |
 | `with_on_message(self, on_message: impl Fn(&AppMessage) + Send + Sync + 'static)` | `Self` | Receives each new message you wrote to your users in the dashboard. Call it on the new client, before `login`; also called from the background thread |
-| `with_message_state_path(self, path: impl Into<PathBuf>)` | `Self` | The file in which the SDK remembers which show-once messages were delivered. The SDK creates it; without this no file is written and such a message comes once per start |
+| `with_message_state_path(self, path: impl Into<PathBuf>)` | `Self` | The file in which the SDK remembers which show-once messages were delivered. By default one file per app in the user's own data folder; `with_message_state_path("")` writes no file, and such a message then comes once per start |
 | `login(&self, license_key: &str)` | `Result<LoginResult, AuthForgeError>` | Activates online and starts the background check thread |
 | `validate_license(&self, license_key: &str)` | `Result<LoginResult, AuthForgeError>` | Same validate + signatures; no session/background thread; no `on_failure` on transport failure |
 | `validate_license_with_updates_until(&self, license_key: &str)` | `Result<(LoginResult, Option<String>), AuthForgeError>` | `validate_license`, with the end of the license's update window from the same signed payload beside the result; `None` when the license has none |
@@ -209,7 +209,6 @@ The app's owner writes messages and sets a minimum version in the dashboard (the
 ```rust
 let client = AuthForgeClient::new(config)
     .with_app_version(env!("CARGO_PKG_VERSION"))
-    .with_message_state_path(state_file)
     .with_on_message(move |message| {
         let _ = notices.send(message.clone()); // the UI shows title and body as plain text
     });
@@ -218,7 +217,7 @@ if client.login(license_key).is_ok() && client.is_update_required() == Some(true
 }
 ```
 
-`with_on_message` gets each message once per client, before the login call returns or from a background check. `with_message_state_path` names a file in the app's per-user data folder in which the SDK remembers delivered show-once messages; without it no file is written and they come once per start. `get_app_messages()` lists all current ones. `is_update_required()` is `None` when the SDK cannot tell (no session, or `with_app_version` missing or not one to four whole numbers joined by dots); do not treat that as outdated.
+`with_on_message` gets each message once per client, before the login call returns or from a background check. The SDK remembers delivered show-once messages in a file of its own in the user's data folder; `with_message_state_path` names another one, and `with_message_state_path("")` writes none. `get_app_messages()` lists all current ones. `is_update_required()` is `None` when the SDK cannot tell (no session, or `with_app_version` missing or not one to four whole numbers joined by dots); do not treat that as outdated.
 
 ### Graceful shutdown
 

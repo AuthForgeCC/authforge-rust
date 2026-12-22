@@ -816,10 +816,11 @@ impl AuthForgeClient {
             session_ttl_seconds: config.session_ttl_seconds,
         };
 
+        let messages = messages::Messages::new(&runtime_cfg.app_id);
         let inner = ClientInner {
             cfg: runtime_cfg,
             app_version: Mutex::new(None),
-            messages: Mutex::default(),
+            messages: Mutex::new(messages),
             hwid,
             hwid_source,
             state: Arc::new(Mutex::new(SessionState {

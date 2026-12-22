@@ -4,12 +4,14 @@
 
 use super::{offline, parse_iso8601_ms, signed_at, AuthForgeClient, SessionKind, SessionState};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::collections::HashSet;
+use std::ffi::OsString;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
-use std::{fs, io, thread};
+use std::{env, fs, io, thread};
 
 /// A message the app's owner wrote in the AuthForge dashboard, as the server
 /// signed it. `title` and `body` are plain text, whatever they look like:
@@ -37,13 +39,65 @@ pub struct AppMessage {
 pub type MessageCallback = dyn Fn(&AppMessage) + Send + Sync;
 
 /// The client's message settings, and what it has delivered.
-#[derive(Default)]
 pub(crate) struct Messages {
     on_message: Option<Arc<MessageCallback>>,
-    state_path: Option<PathBuf>,
+    /// Where delivered show-once messages are remembered, or `None`.
+    pub(crate) state_path: Option<PathBuf>,
     /// Ids handed to `on_message` by this client.
     delivered: HashSet<String>,
     state_warned: bool,
+}
+
+impl Messages {
+    pub(crate) fn new(app_id: &str) -> Self {
+        Self {
+            on_message: None,
+            state_path: default_message_state_path(app_id, env::consts::OS, |name| {
+                env::var_os(name)
+            }),
+            delivered: HashSet::new(),
+            state_warned: false,
+        }
+    }
+}
+
+/// The message state file of an app that names none: one per app in the user's
+/// own data folder, the same for every AuthForge SDK. `None` when there is no
+/// such folder (a service without `HOME`).
+pub(crate) fn default_message_state_path(
+    app_id: &str,
+    os: &str,
+    env: impl Fn(&str) -> Option<OsString>,
+) -> Option<PathBuf> {
+    let var = |name| {
+        env(name)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    };
+    let (base, folder) = match os {
+        "windows" => (var("LOCALAPPDATA")?, "AuthForge"),
+        "macos" => (
+            var("HOME")?.join("Library").join("Application Support"),
+            "AuthForge",
+        ),
+        _ => (
+            var("XDG_STATE_HOME").or_else(|| Some(var("HOME")?.join(".local").join("state")))?,
+            "authforge",
+        ),
+    };
+    if !base.is_absolute() {
+        return None;
+    }
+    let hash = Sha256::digest(app_id.as_bytes());
+    let name: String = hash[..16]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    Some(
+        base.join(folder)
+            .join("messages")
+            .join(format!("{name}.json")),
+    )
 }
 
 impl AuthForgeClient {
@@ -52,7 +106,7 @@ impl AuthForgeClient {
     /// [`Self::activate_offline`] before they return, and on the background
     /// thread after a check that brought one. Each message once per client,
     /// by its id. A `show_once` message is delivered once across restarts
-    /// with [`Self::with_message_state_path`], and once per start without it.
+    /// (see [`Self::with_message_state_path`]).
     ///
     /// ```no_run
     /// # use authforge::{AuthForgeClient, AuthForgeConfig};
@@ -74,15 +128,18 @@ impl AuthForgeClient {
     }
 
     /// Sets the file in which the SDK remembers which `show_once` messages
-    /// the [`Self::with_on_message`] callback has received. Choose a place
-    /// your app may write to and keeps between starts, for example in its
-    /// per-user data folder. The SDK creates the file and its folder when
-    /// the first such message is delivered; it holds the ids of the messages
-    /// and nothing else. A file the SDK did not write is never overwritten.
-    /// Without this call the SDK writes no file. Call it before `login`.
+    /// the [`Self::with_on_message`] callback has received. Without this call
+    /// it is a file for this app in the user's own data folder:
+    /// `%LOCALAPPDATA%\AuthForge\messages` on Windows,
+    /// `~/Library/Application Support/AuthForge/messages` on macOS, otherwise
+    /// `$XDG_STATE_HOME/authforge/messages` or
+    /// `~/.local/state/authforge/messages`. The SDK creates the file and its
+    /// folder when the first such message is delivered; it holds the ids of
+    /// the messages and nothing else. A file the SDK did not write is never
+    /// overwritten. With `""` the SDK writes no file. Call it before `login`.
     #[must_use]
     pub fn with_message_state_path(self, path: impl Into<PathBuf>) -> Self {
-        self.messages().state_path = Some(path.into());
+        self.messages().state_path = Some(path.into()).filter(|path| !path.as_os_str().is_empty());
         self
     }
 

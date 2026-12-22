@@ -431,7 +431,6 @@ Write a message to everyone who runs your app, and set the oldest version you st
 ```rust
 let client = AuthForgeClient::new(config)
     .with_app_version(env!("CARGO_PKG_VERSION"))
-    .with_message_state_path(data_dir.join("authforge-messages.json")) // your app's per-user data folder
     .with_on_message(|message| {
         // Called from a background thread too: hand it to your UI thread.
         println!("{}: {}\n{}", message.severity, message.title, message.body);
@@ -445,7 +444,7 @@ if client.login(license_key).is_ok() && client.is_update_required() == Some(true
 
 - **Show the text as plain text.** `title` and `body` are text, whatever they look like. Never render them as HTML or Markdown.
 - `with_on_message` receives each message once per client: during `login`, `login_from_file` and `activate_offline`, before they return, and from the background check that brings a new one. With `online_heartbeat: true` that is within one check-in interval. Editing a message does not deliver it again. If the callback panics, the SDK writes one line to stderr and goes on; a show-once message is then delivered again at the next start.
-- **Show once.** A message marked **Show once** is delivered once on each computer when you use `with_message_state_path`. The SDK creates that file and keeps the ids of the delivered messages in it, and nothing else. It never overwrites a file it did not write. Copies of your app that start at the same moment can each receive the message. Without `with_message_state_path` the SDK writes no file, and such a message is delivered once per start.
+- **Show once.** A message marked **Show once** is delivered once on each computer (for each user of it). The SDK remembers its id in a file, which it creates when it delivers the first such message: `%LOCALAPPDATA%\AuthForge\messages` on Windows, `~/Library/Application Support/AuthForge/messages` on macOS, otherwise `$XDG_STATE_HOME/authforge/messages` or `~/.local/state/authforge/messages`, one file per app with nothing but ids in it. `with_message_state_path` names another file, and `with_message_state_path("")` turns it off: the SDK then writes no file, and such a message is delivered once per start. The SDK never overwrites a file it did not write. Copies of your app that start at the same moment can each receive the message.
 - `get_app_messages()` lists the current messages, the delivered ones included, for example for a news page in your app. A message is left out once its end has passed.
 - `is_update_required()` compares `with_app_version` with `get_min_app_version()`, and `is_update_available()` with `get_latest_app_version()`: `Some(true)` when your app is older, `Some(false)` when it is not, or when you set no such version. The answer is `None` without a session, or when you set one but the version your app gives is missing or is not one to four whole numbers joined by dots (`2.4.1` can be compared, `2.4.1-beta` cannot).
 - `validate_license` delivers no message. An offline file holds the messages and versions from when it was made.

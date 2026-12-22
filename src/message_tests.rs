@@ -7,7 +7,7 @@ use super::*;
 use ed25519_dalek::SigningKey;
 use serde_json::json;
 use std::cell::{Cell, RefCell};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU32;
 use std::{env, fs};
 
@@ -119,6 +119,7 @@ impl VectorSession {
             &clocks,
             record_warning,
         )
+        .with_message_state_path("")
         .with_on_message(move |message| {
             recorded.lock().expect("received").push(message.id.clone());
         });
@@ -344,7 +345,7 @@ impl App {
         });
         match &self.state_path {
             Some(path) => client.with_message_state_path(path),
-            None => client,
+            None => client.with_message_state_path(""),
         }
     }
 
@@ -401,7 +402,73 @@ fn a_show_once_message_is_delivered_once_across_restarts() {
 }
 
 #[test]
-fn without_a_state_path_no_file_is_written_and_every_start_delivers() {
+fn the_default_state_file_is_in_the_users_data_folder() {
+    let dir = TempDir::new();
+    let home = &dir.0;
+    let state = home.join("state");
+    let name = Path::new("messages").join("b58b0cb4ecdea3c65311b4ca8833fe47.json");
+    let path_on = |os: &str, vars: &[(&str, &Path)]| {
+        super::messages::default_message_state_path("test-app", os, |name| {
+            let var = vars.iter().find(|(key, _)| *key == name);
+            var.map(|(_, value)| value.as_os_str().to_owned())
+        })
+    };
+    let relative = Path::new("relative");
+    for (os, vars, folder) in [
+        (
+            "windows",
+            &[("LOCALAPPDATA", home.as_path()), ("HOME", &state)][..],
+            home.join("AuthForge"),
+        ),
+        (
+            "macos",
+            &[("HOME", home)],
+            home.join("Library/Application Support/AuthForge"),
+        ),
+        (
+            "linux",
+            &[("HOME", home)],
+            home.join(".local/state/authforge"),
+        ),
+        (
+            "linux",
+            &[("HOME", home), ("XDG_STATE_HOME", &state)],
+            state.join("authforge"),
+        ),
+    ] {
+        assert_eq!(path_on(os, vars), Some(folder.join(&name)), "{os}");
+    }
+    for os in ["windows", "macos", "linux"] {
+        assert_eq!(path_on(os, &[]), None);
+        assert_eq!(path_on(os, &[("HOME", Path::new(""))]), None);
+        assert_eq!(
+            path_on(os, &[("HOME", relative), ("LOCALAPPDATA", relative)]),
+            None
+        );
+    }
+
+    // A client that names no file uses that one.
+    let config = AuthForgeConfig {
+        app_id: "test-app".into(),
+        ..Default::default()
+    };
+    let client = AuthForgeClient::new(config);
+    let in_use = client
+        .inner
+        .messages
+        .lock()
+        .expect("messages")
+        .state_path
+        .clone();
+    let expected =
+        super::messages::default_message_state_path("test-app", env::consts::OS, |name| {
+            env::var_os(name)
+        });
+    assert_eq!(in_use, expected);
+}
+
+#[test]
+fn with_the_file_turned_off_every_start_delivers() {
     let app = App::new(None);
     for _ in 0..2 {
         let client = app.login(&[once("msg_1")]);
