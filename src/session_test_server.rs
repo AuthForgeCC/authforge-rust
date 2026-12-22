@@ -33,6 +33,16 @@ pub(crate) enum Reply {
         lifetime: i64,
         fields: Vec<(&'static str, Value)>,
     },
+    /// HTTP 200 with the kill switch's signed refusal to the request, as the
+    /// server writes it (public-auth/signed-failure.ts), for `license_key`
+    /// (the issuer's when `None`). `unsigned` are the members of the answer
+    /// beside `payload`, `signature` and `keyId`: the server's are `status`
+    /// `failed` and `error` `app_disabled`, and someone between the app and
+    /// the server can send others.
+    Refusal {
+        license_key: Option<String>,
+        unsigned: Vec<(&'static str, Value)>,
+    },
     /// HTTP `status` with `{"status":"failed","error":error}`.
     Error { status: u16, error: String },
     /// HTTP `status` with this body as it is.
@@ -230,6 +240,31 @@ fn answer(
                 response
             };
             write_response(&mut stream, 200, &response);
+        }
+        Reply::Refusal {
+            license_key,
+            unsigned,
+        } => {
+            let license_key = license_key.unwrap_or_else(|| issuer.license_key.clone());
+            let payload = STANDARD.encode(object(&[
+                ("status", "failed".into()),
+                ("error", "kill_switch".into()),
+                ("message", "This version has been withdrawn.".into()),
+                ("appId", issuer.app_id.as_str().into()),
+                ("licenseKey", license_key.into()),
+                ("hwid", body["hwid"].clone()),
+                ("nonce", body["nonce"].clone()),
+                ("timestamp", "2026-12-15T12:00:00.000Z".into()),
+                ("requestId", "00000000-0000-4000-8000-000000000001".into()),
+            ]));
+            let signature = STANDARD.encode(issuer.signing_key.sign(payload.as_bytes()).to_bytes());
+            let mut fields: Vec<(&str, Value)> = unsigned;
+            fields.extend([
+                ("payload", payload.into()),
+                ("signature", signature.into()),
+                ("keyId", issuer.key_id.as_str().into()),
+            ]);
+            write_response(&mut stream, 200, &object(&fields));
         }
         Reply::Error { status, error } => {
             let response = object(&[("status", "failed".into()), ("error", error.into())]);

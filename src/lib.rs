@@ -1794,6 +1794,17 @@ impl AuthForgeClient {
         }
 
         let payload_bytes = decode_base64_any(&payload_b64)?;
+        // A refusal the server signed (the kill switch, a sign-out) says
+        // "status":"failed" inside the payload. It is never a session,
+        // whatever the unsigned status beside the payload says: that one can
+        // be changed on the way. It is no verdict on the license either, so
+        // the code is a transient one.
+        if signed_status_is_failed(&payload_bytes) {
+            return Err(AuthForgeError::Other(
+                "unexpected_response: the signed payload is a refusal, the answer says success"
+                    .to_string(),
+            ));
+        }
         let payload: SignedPayload = serde_json::from_slice(&payload_bytes)
             .map_err(|err| AuthForgeError::Other(format!("invalid_payload_json: {err}")))?;
 
@@ -2070,6 +2081,9 @@ mod session_test_server;
 
 #[cfg(test)]
 mod renewal_tests;
+
+#[cfg(test)]
+mod signed_refusal_tests;
 
 #[cfg(test)]
 mod session_scenario_tests;
@@ -3279,6 +3293,20 @@ fn map_server_error(error: &str) -> AuthForgeError {
 /// `false` only when the signed payload carries `field` as a string that
 /// differs from the value this client sent. The server echoes request values
 /// byte for byte; payloads without the field (older servers) pass.
+/// `true` when the signed payload is a JSON object whose own `status` is the
+/// text `failed`: a refusal the server signed, not a session.
+fn signed_status_is_failed(payload_bytes: &[u8]) -> bool {
+    serde_json::from_slice::<Value>(payload_bytes)
+        .ok()
+        .and_then(|payload| {
+            payload
+                .get("status")
+                .and_then(Value::as_str)
+                .map(|status| status.trim().eq_ignore_ascii_case("failed"))
+        })
+        .unwrap_or(false)
+}
+
 fn payload_echoes(payload: &SignedPayload, field: &str, sent: &str) -> bool {
     match payload.other.get(field).and_then(Value::as_str) {
         Some(echoed) => echoed == sent,

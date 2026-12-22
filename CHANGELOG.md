@@ -9,6 +9,10 @@
 - **The minimum version**: `get_min_app_version()` and `get_latest_app_version()` return the versions you set in the dashboard, and `is_update_required()` and `is_update_available()` compare them with `with_app_version`. The SDK only reports them; the session goes on.
 - An app that uses none of this behaves as before: no callback, no file and the same requests.
 
+### Fixes
+
+- **A refusal that the server signed is never a session.** A refusal such as the kill switch's says `"status":"failed"` inside its signed payload. `login()`, `validate_license()`, a renewal and a check-in now refuse such a payload with `unexpected_response`, whatever the unsigned `status` beside the payload says: that one can be changed on the way. Such an answer was already refused, with `invalid_payload_json`, because it holds no session token; the refusal no longer rests on that. `unexpected_response` is a transient code, so a check-in or a renewal that gets such an answer keeps the session it has.
+
 ## 3.1.0
 
 ### Added
