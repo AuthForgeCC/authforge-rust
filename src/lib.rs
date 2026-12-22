@@ -213,6 +213,25 @@ pub enum AuthForgeError {
     /// The response was not signed by a trusted key, or it was signed for a
     /// different HWID or license key than this client sent.
     SignatureMismatch,
+    /// `kill_switch`: the app's owner switched the app off for its users (the
+    /// kill switch in the dashboard). The value is the text the owner wrote
+    /// for them, plain text of up to 200 characters, or `None` when there is
+    /// none; [`Self::kill_switch_message`] reads it. Definitive: a login, a
+    /// validate-only call, a renewal, a check-in and `activate_offline` fail
+    /// with it while the switch is on, and a session ends. The SDK does not
+    /// end the process.
+    ///
+    /// The SDK builds this variant only from a refusal that the server
+    /// signed for this app, license, device and request. An answer that
+    /// carries the code without a valid signature is the transient
+    /// `unexpected_response` and ends no session.
+    KillSwitch(Option<String>),
+    /// `signed_out`: "sign out everywhere" on the license ended the sessions
+    /// issued before it; this one was refused at its check-in or renewal.
+    /// Definitive for the session; the license is still active and a new
+    /// [`AuthForgeClient::login`] works. Like [`Self::KillSwitch`], only
+    /// from a refusal the server signed for this request.
+    SignedOut,
     NetworkError(String),
     Other(String),
 }
@@ -225,7 +244,8 @@ impl AuthForgeError {
     /// `"unexpected_response"`, `"offline_file_rejected"`, ...). Always the
     /// bare code: for [`Self::AppSecretRequired`] it is
     /// `"app_secret_required"`, and only the `Display` form carries the
-    /// longer message.
+    /// longer message. [`Self::KillSwitch`] is `"kill_switch"` with and
+    /// without a message, and [`Self::SignedOut`] is `"signed_out"`.
     pub fn code(&self) -> &str {
         match self {
             Self::InvalidApp => "invalid_app",
@@ -246,6 +266,8 @@ impl AuthForgeError {
             Self::MalformedRequest => "malformed_request",
             Self::SystemError => "system_error",
             Self::SignatureMismatch => "signature_mismatch",
+            Self::KillSwitch(_) => "kill_switch",
+            Self::SignedOut => "signed_out",
             Self::NetworkError(detail) => {
                 if detail.starts_with("timeout") {
                     "timeout"
@@ -255,7 +277,7 @@ impl AuthForgeError {
                     "network_error"
                 }
             }
-            Self::Other(detail) => detail.split(':').next().unwrap_or_default().trim(),
+            Self::Other(detail) => other_code(detail),
         }
     }
 
@@ -272,6 +294,25 @@ impl AuthForgeError {
     pub fn is_fatal(&self) -> bool {
         !self.is_transient()
     }
+
+    /// For [`Self::KillSwitch`]: the text the app's owner wrote for the
+    /// app's users when switching the app off, taken from the refusal
+    /// AuthForge signed. Plain text of up to 200 characters: show it as
+    /// text, never as HTML or Markdown. `None` when the owner wrote none,
+    /// and for every other error. The `Display` form holds it too, after
+    /// `kill_switch: `.
+    pub fn kill_switch_message(&self) -> Option<&str> {
+        match self {
+            Self::KillSwitch(Some(text)) if !text.is_empty() => Some(text),
+            _ => None,
+        }
+    }
+}
+
+/// The code of an [`AuthForgeError::Other`]: its text up to the first colon,
+/// without surrounding whitespace.
+fn other_code(detail: &str) -> &str {
+    detail.split(':').next().unwrap_or_default().trim()
 }
 
 /// The message (`Display` form) of [`AuthForgeError::AppSecretRequired`]:
@@ -291,6 +332,10 @@ impl fmt::Display for AuthForgeError {
             }
             Self::NetworkError(detail) | Self::Other(detail) => f.write_str(detail),
             Self::RateLimitedWithDetail(message) => f.write_str(message),
+            Self::KillSwitch(_) => match self.kill_switch_message() {
+                Some(text) => write!(f, "kill_switch: {text}"),
+                None => f.write_str("kill_switch"),
+            },
             _ => f.write_str(self.code()),
         }
     }
@@ -300,6 +345,11 @@ impl std::error::Error for AuthForgeError {}
 
 /// Codes that definitively end the session. Every other code, including
 /// codes this SDK version doesn't know, is transient.
+///
+/// `kill_switch` (the app was switched off for its users) and `signed_out`
+/// ("sign out everywhere" on the license) are reported only from a refusal
+/// the server signed for the request at hand; an answer that carries either
+/// without a valid signature is `unexpected_response`, which is transient.
 pub const DEFINITIVE_ERROR_CODES: &[&str] = &[
     "revoked",
     "expired",
@@ -312,6 +362,9 @@ pub const DEFINITIVE_ERROR_CODES: &[&str] = &[
     // The app requires its app secret and the client has none.
     "app_secret_required",
     "signature_mismatch",
+    // Only from a refusal the server signed (see `read_signed_failure`).
+    "kill_switch",
+    "signed_out",
     // Self-serve offline activation (`activate_offline`).
     "offline_activation_disabled",
     "offline_activation_requires_perpetual",
@@ -643,8 +696,14 @@ pub struct AuthForgeClient {
 struct SignedResponse {
     #[serde(default)]
     status: Value,
-    payload: Option<String>,
-    signature: Option<String>,
+    /// The signed part: both are base64 text in every answer the server
+    /// sends. Raw JSON, so that a refusal whose signed part has another
+    /// shape is read as a refusal that does not verify
+    /// ([`read_signed_failure`]); an answer that says success with such a
+    /// part is unparseable, as before ([`parse_signed_response`]). Absent
+    /// and `null` are both `None`.
+    payload: Option<Value>,
+    signature: Option<Value>,
     error: Option<String>,
     /// `/auth/offline/activate` only: the armored `.authforge` file and
     /// whether this machine already had it. Kept as raw JSON so an odd value
@@ -689,6 +748,11 @@ struct ValidateRequest<'a> {
     license_key: &'a str,
     hwid: &'a str,
     nonce: &'a str,
+    /// A renewal only: the token of the session it renews, expired or not.
+    /// A login and a validate-only call never send it, and a renewal by a
+    /// client that holds no token leaves it out.
+    #[serde(borrow, default, skip_serializing_if = "Option::is_none")]
+    session_token: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     ttl_seconds: Option<u64>,
     /// Left out of the body when the app did not give its version.
@@ -1269,7 +1333,8 @@ impl AuthForgeClient {
     /// `offline_activation_requires_perpetual`,
     /// `offline_activation_requires_seats`, `offline_activation_limit_reached`
     /// arrive as `Other(code)` and are fatal; `hwid_mismatch` here means no
-    /// free seat); `offline_file_rejected: <reason>` when the returned file
+    /// free seat; [`AuthForgeError::KillSwitch`] while the app's kill switch
+    /// is on); `offline_file_rejected: <reason>` when the returned file
     /// fails verification; `unexpected_response` for a success without a
     /// file; `file_write_failed` (transient) when `path` cannot be written.
     /// On any error nothing is written to `path` and session state is left
@@ -1310,7 +1375,7 @@ impl AuthForgeClient {
         };
         // Errors are reported only through the return value: no `on_failure`,
         // not even for network failures.
-        let (response, _) = self.post_json(
+        let (response, used_nonce) = self.post_json(
             "/auth/offline/activate",
             &request,
             false,
@@ -1318,7 +1383,11 @@ impl AuthForgeClient {
             false,
         )?;
         if !is_success_status(&response.status) {
-            return Err(server_verdict_error(&response));
+            return Err(self.failure_from(
+                &response,
+                license_key,
+                used_nonce.as_deref().unwrap_or(&nonce),
+            ));
         }
         let file = response
             .file
@@ -1415,6 +1484,7 @@ impl AuthForgeClient {
             license_key,
             hwid: &self.inner.hwid,
             nonce: &nonce,
+            session_token: None,
             ttl_seconds: self.inner.cfg.session_ttl_seconds,
             app_version: self.inner.app_version(),
         };
@@ -1501,7 +1571,15 @@ impl AuthForgeClient {
             return Ok(());
         }
         if !is_success_status(&response.status) {
-            return Err(heartbeat_failure_error(&response));
+            // First the shape of a verdict, then its signed part, if any.
+            if let Some(malformed) = malformed_check_in_failure(&response) {
+                return Err(malformed);
+            }
+            return Err(self.failure_from(
+                &response,
+                &license_key,
+                used_nonce.as_deref().unwrap_or(&nonce),
+            ));
         }
         let payload = self.verify_signed_response(
             response,
@@ -1525,21 +1603,23 @@ impl AuthForgeClient {
 
     /// One renewal (`POST /auth/renew`) for the session `generation`
     /// identifies: a new signed session for the same license key and HWID
-    /// (with the app secret when the client has one), checked as a login
+    /// (with the app secret when the client has one, and with the token of
+    /// the session it renews), checked as a login
     /// response is. A success replaces the token, the
     /// expiry, the lifetime, the session data and both variable maps (a map
     /// the response does not carry is gone). Returns `Ok(())` without
     /// touching state once that session was replaced.
     fn renew_session(&self, generation: u64) -> Result<(), AuthForgeError> {
-        let license_key = {
+        let (license_key, session_token) = {
             let state = self.lock_state()?;
             if state.generation != generation {
                 return Ok(());
             }
-            state
+            let license_key = state
                 .license_key
                 .clone()
-                .ok_or_else(|| AuthForgeError::Other("missing_license_key".to_string()))?
+                .ok_or_else(|| AuthForgeError::Other("missing_license_key".to_string()))?;
+            (license_key, state.session_token.clone())
         };
 
         let nonce = generate_nonce()?;
@@ -1549,6 +1629,11 @@ impl AuthForgeClient {
             license_key: &license_key,
             hwid: &self.inner.hwid,
             nonce: &nonce,
+            // The session being renewed, expired or not, exactly as held.
+            // After "sign out everywhere" the server renews only for a
+            // device that shows a session issued since then; without it
+            // every later renewal of that license would be refused.
+            session_token: session_token.as_deref().filter(|token| !token.is_empty()),
             ttl_seconds: self.inner.cfg.session_ttl_seconds,
             app_version: self.inner.app_version(),
         };
@@ -1775,15 +1860,11 @@ impl AuthForgeClient {
         license_key: &str,
     ) -> Result<SignedPayload, AuthForgeError> {
         if !is_success_status(&response.status) {
-            return Err(server_verdict_error(&response));
+            return Err(self.failure_from(&response, license_key, expected_nonce));
         }
 
-        let payload_b64 = response
-            .payload
-            .ok_or_else(|| AuthForgeError::Other("missing_payload".to_string()))?;
-        let signature = response
-            .signature
-            .ok_or_else(|| AuthForgeError::Other("missing_signature".to_string()))?;
+        let payload_b64 = signed_part_text(response.payload, "missing_payload")?;
+        let signature = signed_part_text(response.signature, "missing_signature")?;
 
         if !verify_payload_signature_ed25519_any(
             &payload_b64,
@@ -1822,6 +1903,28 @@ impl AuthForgeClient {
         }
 
         Ok(payload)
+    }
+
+    /// The failure of an answer whose unsigned `status` is not a success, to
+    /// the request this client sent with `license_key` (for a check-in, the
+    /// license key of its session), its HWID and `nonce` (the nonce of the
+    /// attempt that was answered). See [`failure_from`].
+    fn failure_from(
+        &self,
+        response: &SignedResponse,
+        license_key: &str,
+        nonce: &str,
+    ) -> AuthForgeError {
+        failure_from(
+            response,
+            &self.inner.cfg.app_id,
+            &self.inner.cfg.public_keys,
+            &RefusedRequest {
+                license_key,
+                hwid: &self.inner.hwid,
+                nonce: Some(nonce),
+            },
+        )
     }
 
     fn start_heartbeat_thread(&self) {
@@ -3173,32 +3276,226 @@ fn parse_signed_response(body: String) -> Result<SignedResponse, AuthForgeError>
             "invalid_json_response: expected a JSON object".to_string(),
         ));
     }
-    serde_json::from_value::<SignedResponse>(value)
-        .map_err(|err| AuthForgeError::NetworkError(format!("invalid_json_response: {err}")))
+    let invalid = |err: serde_json::Error| {
+        AuthForgeError::NetworkError(format!("invalid_json_response: {err}"))
+    };
+    let response = serde_json::from_value::<SignedResponse>(value).map_err(invalid)?;
+    // An answer that says success carries its signed part as text; with
+    // anything else it is unparseable, as it was when both were typed as
+    // text. In a refusal such a part is read by `read_signed_failure`.
+    if is_success_status(&response.status) {
+        for part in [&response.payload, &response.signature]
+            .into_iter()
+            .flatten()
+            .filter(|part| !part.is_string())
+        {
+            serde_json::from_value::<String>(part.clone()).map_err(invalid)?;
+        }
+    }
+    Ok(response)
+}
+
+/// The text of a signed part (`payload`, `signature`) of an answer that says
+/// success, or the code `missing` without it.
+fn signed_part_text(part: Option<Value>, missing: &str) -> Result<String, AuthForgeError> {
+    match part {
+        Some(Value::String(text)) => Ok(text),
+        _ => Err(AuthForgeError::Other(missing.to_string())),
+    }
 }
 
 /// A failed check-in is an AuthForge verdict only when the body carries
-/// `"status": "failed"` and a non-empty `error`; any other failure body is
-/// the transient `unexpected_response`.
-fn heartbeat_failure_error(response: &SignedResponse) -> AuthForgeError {
+/// `"status": "failed"` and a non-empty `error`; for any other failure body
+/// this returns the transient `unexpected_response`. `None` for a verdict,
+/// which [`failure_from`] then reads.
+fn malformed_check_in_failure(response: &SignedResponse) -> Option<AuthForgeError> {
     let failed = response
         .status
         .as_str()
         .is_some_and(|status| status.trim().eq_ignore_ascii_case("failed"));
     match response.error.as_deref().map(str::trim) {
-        Some(code) if failed && !code.is_empty() => {
-            response_error(&code.to_ascii_lowercase(), response)
-        }
-        _ => AuthForgeError::Other(format!(
+        Some(code) if failed && !code.is_empty() => None,
+        _ => Some(AuthForgeError::Other(format!(
             "unexpected_response: status={}, error={}",
             response.status,
             Value::from(response.error.clone())
-        )),
+        ))),
     }
 }
 
-/// The error for a failed `/auth/validate` or `/auth/offline/activate`
-/// response: the normalized server code, or `unknown_error` without one.
+/// What a failed answer has to be bound to: the license key, the HWID and
+/// the nonce this client sent in the request it answers (after a retry, the
+/// nonce of the attempt that was answered; for a check-in, the license key
+/// of the client's session). The SDK always sends a nonce; `None` is a
+/// request that carried none.
+struct RefusedRequest<'a> {
+    license_key: &'a str,
+    hwid: &'a str,
+    nonce: Option<&'a str>,
+}
+
+/// What [`read_signed_failure`] found in a failed answer.
+#[derive(Debug, PartialEq, Eq)]
+enum SignedFailure {
+    /// No signed part: neither `payload` nor `signature`.
+    Unsigned,
+    /// A refusal that the server signed for this request: its code and, when
+    /// the payload has a non-empty one, its message.
+    Accepted {
+        code: String,
+        message: Option<String>,
+    },
+    /// A signed part that is not this request's refusal, and why.
+    Rejected(&'static str),
+}
+
+const REFUSAL_INCOMPLETE: &str = "the refusal's signed part is incomplete";
+const REFUSAL_NOT_VERIFIED: &str = "the refusal's signature does not verify";
+const REFUSAL_NOT_A_REFUSAL: &str = "the signed payload is not a refusal";
+const REFUSAL_NOT_THIS_REQUEST: &str = "the signed refusal is not for this request";
+
+/// The codes of the kill switch and of "sign out everywhere". The server
+/// sends them only inside a signed refusal, next to an unsigned code that
+/// older SDKs know (`app_disabled`, `session_expired`). They end a session,
+/// so this SDK takes them from a refusal it has verified and from nowhere
+/// else: as the unsigned `error` of an answer they are `unexpected_response`.
+const SIGNED_ONLY_ERROR_CODES: [&str; 2] = ["kill_switch", "signed_out"];
+
+/// `true` for the form of a server error code: `^[a-z][a-z0-9_]{0,63}$`.
+fn is_server_error_code(code: &str) -> bool {
+    let bytes = code.as_bytes();
+    (1..=64).contains(&bytes.len())
+        && bytes[0].is_ascii_lowercase()
+        && bytes
+            .iter()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'_')
+}
+
+/// Reads the signed part of a refusal (the server's
+/// public-auth/signed-failure.ts; the shared cases are in
+/// `signed_failure_vectors.json`).
+///
+/// [`SignedFailure::Unsigned`] when the answer has none.
+/// [`SignedFailure::Accepted`] means all of: `payload` and `signature` are
+/// non-empty text; the Ed25519 signature over the payload text verifies with
+/// one of `public_keys`; the payload decodes to a JSON object whose own
+/// `status` is exactly `failed` and whose `error` has the form of a code;
+/// its `appId`, `licenseKey` and `hwid` are strings equal to `app_id` and to
+/// the request's values; its `nonce` is the request's (a request that sent
+/// none accepts only a payload that has none). Everything else is
+/// [`SignedFailure::Rejected`]. Comparisons are exact: no trimming, no case
+/// folding. Nothing is taken from a payload before its signature has
+/// verified, and the payload is read as plain JSON, never as a session
+/// ([`SignedPayload`]).
+fn read_signed_failure(
+    response: &SignedResponse,
+    app_id: &str,
+    public_keys: &[String],
+    request: &RefusedRequest<'_>,
+) -> SignedFailure {
+    let (payload, signature) = match (&response.payload, &response.signature) {
+        (None, None) => return SignedFailure::Unsigned,
+        (Some(Value::String(payload)), Some(Value::String(signature)))
+            if !payload.is_empty() && !signature.is_empty() =>
+        {
+            (payload, signature)
+        }
+        _ => return SignedFailure::Rejected(REFUSAL_INCOMPLETE),
+    };
+    // A signature that cannot be decoded is one that does not verify.
+    if !matches!(
+        verify_payload_signature_ed25519_any(payload, signature, public_keys),
+        Ok(true)
+    ) {
+        return SignedFailure::Rejected(REFUSAL_NOT_VERIFIED);
+    }
+
+    let decoded = decode_base64_any(payload)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+    let Some(Value::Object(body)) = decoded else {
+        return SignedFailure::Rejected(REFUSAL_NOT_A_REFUSAL);
+    };
+    if body.get("status").and_then(Value::as_str) != Some("failed") {
+        return SignedFailure::Rejected(REFUSAL_NOT_A_REFUSAL);
+    }
+    let Some(code) = body
+        .get("error")
+        .and_then(Value::as_str)
+        .filter(|code| is_server_error_code(code))
+    else {
+        return SignedFailure::Rejected(REFUSAL_NOT_A_REFUSAL);
+    };
+
+    let same = |member: &str, sent: &str| body.get(member).and_then(Value::as_str) == Some(sent);
+    let nonce_matches = match request.nonce {
+        Some(nonce) => same("nonce", nonce),
+        None => !body.contains_key("nonce"),
+    };
+    if !same("appId", app_id)
+        || !same("licenseKey", request.license_key)
+        || !same("hwid", request.hwid)
+        || !nonce_matches
+    {
+        return SignedFailure::Rejected(REFUSAL_NOT_THIS_REQUEST);
+    }
+
+    let message = body
+        .get("message")
+        .and_then(Value::as_str)
+        .filter(|message| !message.is_empty())
+        .map(str::to_string);
+    SignedFailure::Accepted {
+        code: code.to_string(),
+        message,
+    }
+}
+
+/// The failure of an answer whose unsigned `status` is not a success: a
+/// login, a validate-only call, a renewal, a check-in or an offline
+/// activation. `request` is what the answer has to be bound to.
+///
+/// - No signed part (no `payload`, no `signature`): the unsigned `error`, as
+///   in every release before 3.2.0 ([`server_verdict_error`]). The two codes
+///   that only a signed refusal may carry are `unexpected_response` there.
+/// - A signed part that verifies and is bound to this request: the code
+///   inside it (`kill_switch`, `signed_out`), and for the kill switch the
+///   owner's message. The unsigned `error` beside it is ignored.
+/// - A signed part that does not verify, or that was signed for another
+///   request, device, license or app, or that is no refusal:
+///   `unexpected_response`, a transient code. It is treated as an answer
+///   that got damaged on the way, so it ends no session.
+fn failure_from(
+    response: &SignedResponse,
+    app_id: &str,
+    public_keys: &[String],
+    request: &RefusedRequest<'_>,
+) -> AuthForgeError {
+    match read_signed_failure(response, app_id, public_keys, request) {
+        SignedFailure::Accepted { code, message } => signed_refusal_error(&code, message),
+        SignedFailure::Rejected(reason) => {
+            AuthForgeError::Other(format!("unexpected_response: {reason}"))
+        }
+        SignedFailure::Unsigned => server_verdict_error(response),
+    }
+}
+
+/// The error for the code of a refusal that [`read_signed_failure`]
+/// accepted, and the only place that builds [`AuthForgeError::KillSwitch`]
+/// and [`AuthForgeError::SignedOut`]. The message belongs to the kill switch
+/// alone: for any other code it is dropped, and the error is the one that
+/// code has everywhere else, without any detail from the unsigned answer.
+fn signed_refusal_error(code: &str, message: Option<String>) -> AuthForgeError {
+    match code {
+        "kill_switch" => AuthForgeError::KillSwitch(message),
+        "signed_out" => AuthForgeError::SignedOut,
+        _ => map_server_error(code),
+    }
+}
+
+/// The error for the unsigned `error` of a failed response (a login, a
+/// validate-only call, a renewal, a check-in, an offline activation): the
+/// normalized server code, or `unknown_error` without one.
 fn server_verdict_error(response: &SignedResponse) -> AuthForgeError {
     let code = response
         .error
@@ -3267,7 +3564,20 @@ fn rate_limit_message(response: &SignedResponse) -> Option<String> {
     }
 }
 
+/// The error for a server code that came without a signature (the unsigned
+/// `error` of an answer). The codes in [`SIGNED_ONLY_ERROR_CODES`] are not a
+/// verdict here: only [`signed_refusal_error`] reports them. That holds for
+/// every text that [`AuthForgeError::code`] would read as one of the two,
+/// such as the code in capitals or followed by a colon and more text.
 fn map_server_error(error: &str) -> AuthForgeError {
+    if let Some(code) = SIGNED_ONLY_ERROR_CODES
+        .iter()
+        .find(|code| code.eq_ignore_ascii_case(other_code(error)))
+    {
+        return AuthForgeError::Other(format!(
+            "unexpected_response: {code} without a signed refusal"
+        ));
+    }
     match error {
         "invalid_app" => AuthForgeError::InvalidApp,
         "app_secret_required" => AuthForgeError::AppSecretRequired,

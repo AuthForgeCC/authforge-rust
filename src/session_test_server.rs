@@ -33,14 +33,17 @@ pub(crate) enum Reply {
         lifetime: i64,
         fields: Vec<(&'static str, Value)>,
     },
-    /// HTTP 200 with the kill switch's signed refusal to the request, as the
-    /// server writes it (public-auth/signed-failure.ts), for `license_key`
-    /// (the issuer's when `None`). `unsigned` are the members of the answer
-    /// beside `payload`, `signature` and `keyId`: the server's are `status`
-    /// `failed` and `error` `app_disabled`, and someone between the app and
-    /// the server can send others.
-    Refusal {
-        license_key: Option<String>,
+    /// A refusal the server signed for the request (the kill switch, "sign
+    /// out everywhere"), or what someone between the app and the server
+    /// makes of one.
+    Refusal(Box<Refusal>),
+    /// A session signed for the request as in a success, sent with HTTP
+    /// `status` and with `unsigned` as the members of the answer beside
+    /// `payload`, `signature` and `keyId`: a genuine session payload inside
+    /// an answer that says it failed. It is not the server's last token.
+    SessionAs {
+        lifetime: i64,
+        status: u16,
         unsigned: Vec<(&'static str, Value)>,
     },
     /// HTTP `status` with `{"status":"failed","error":error}`.
@@ -73,7 +76,89 @@ impl Reply {
             error: error.to_string(),
         }
     }
+
+    pub(crate) fn refusal(refusal: Refusal) -> Self {
+        Self::Refusal(Box::new(refusal))
+    }
 }
+
+/// A signed refusal to a request, as the server writes it
+/// (public-auth/signed-failure.ts): HTTP `status` with the JSON body
+/// `{status, error, payload, signature, keyId}`, where `payload` is standard
+/// base64 of the JSON of `{status: "failed", error, message, appId,
+/// licenseKey, hwid, nonce, timestamp, requestId}` in that order (`hwid` and
+/// `nonce` are the request's, `timestamp` is the server clock) and
+/// `signature` is made over the payload text. The other fields change it
+/// into an answer the server would not send.
+pub(crate) struct Refusal {
+    /// The HTTP status: the server's is 403 for the kill switch and 401 for
+    /// a sign-out.
+    pub(crate) status: u16,
+    /// The members of the answer beside `payload`, `signature` and `keyId`:
+    /// the server's are `status` `failed` and `error` `app_disabled` (the
+    /// kill switch) or `session_expired` (a sign-out).
+    pub(crate) unsigned: Vec<(&'static str, Value)>,
+    /// The signed `error`.
+    pub(crate) signed_error: String,
+    /// The signed `message`; the member is left out for `None`.
+    pub(crate) message: Option<String>,
+    /// The JSON text of the signed `message` member, exactly as written
+    /// here, in place of `message`: for text that `serde_json` cannot hold.
+    pub(crate) raw_message: Option<&'static str>,
+    /// The signed `licenseKey`; the issuer's for `None`.
+    pub(crate) license_key: Option<String>,
+    /// Changes to the payload's members before it is signed: `Some` sets a
+    /// member (in its place, or at the end when it is new), `None` removes
+    /// it.
+    pub(crate) edit: Vec<(&'static str, Option<Value>)>,
+    /// Sign with this key in place of the issuer's.
+    pub(crate) signing_key: Option<SigningKey>,
+    /// Sign the payload, then send in its place the payload of the same
+    /// JSON with this message, with the signature of the original.
+    pub(crate) message_after_signing: Option<String>,
+    /// Changes to the members of the answer after signing, as `edit` makes
+    /// them to the payload: `payload` as a number, no `signature`, ...
+    pub(crate) outer: Vec<(&'static str, Option<Value>)>,
+}
+
+impl Refusal {
+    /// The refusal with the signed code `signed_error` as the server sends
+    /// it: 401 beside `session_expired` for `signed_out`, 403 beside
+    /// `app_disabled` for every other code, and no message.
+    pub(crate) fn signed(signed_error: &str) -> Self {
+        let (status, unsigned_error) = match signed_error {
+            "signed_out" => (401, "session_expired"),
+            _ => (403, "app_disabled"),
+        };
+        Self {
+            status,
+            unsigned: vec![
+                ("status", "failed".into()),
+                ("error", unsigned_error.into()),
+            ],
+            signed_error: signed_error.to_string(),
+            message: None,
+            raw_message: None,
+            license_key: None,
+            edit: Vec::new(),
+            signing_key: None,
+            message_after_signing: None,
+            outer: Vec::new(),
+        }
+    }
+
+    /// The kill switch's refusal with the message
+    /// `This version has been withdrawn.`
+    pub(crate) fn kill_switch() -> Self {
+        Self {
+            message: Some(KILL_SWITCH_MESSAGE.to_string()),
+            ..Self::signed("kill_switch")
+        }
+    }
+}
+
+/// The message of [`Refusal::kill_switch`].
+pub(crate) const KILL_SWITCH_MESSAGE: &str = "This version has been withdrawn.";
 
 /// A request as the server received it.
 pub(crate) struct Request {
@@ -235,36 +320,43 @@ fn answer(
                     lifetime,
                     shared.successes,
                     fields,
+                    &[("status", "success".into())],
                 );
                 shared.last_token = Some(token);
                 response
             };
             write_response(&mut stream, 200, &response);
         }
-        Reply::Refusal {
-            license_key,
+        Reply::SessionAs {
+            lifetime,
+            status,
             unsigned,
         } => {
-            let license_key = license_key.unwrap_or_else(|| issuer.license_key.clone());
-            let payload = STANDARD.encode(object(&[
-                ("status", "failed".into()),
-                ("error", "kill_switch".into()),
-                ("message", "This version has been withdrawn.".into()),
-                ("appId", issuer.app_id.as_str().into()),
-                ("licenseKey", license_key.into()),
-                ("hwid", body["hwid"].clone()),
-                ("nonce", body["nonce"].clone()),
-                ("timestamp", "2026-12-15T12:00:00.000Z".into()),
-                ("requestId", "00000000-0000-4000-8000-000000000001".into()),
-            ]));
-            let signature = STANDARD.encode(issuer.signing_key.sign(payload.as_bytes()).to_bytes());
-            let mut fields: Vec<(&str, Value)> = unsigned;
-            fields.extend([
-                ("payload", payload.into()),
-                ("signature", signature.into()),
-                ("keyId", issuer.key_id.as_str().into()),
-            ]);
-            write_response(&mut stream, 200, &object(&fields));
+            let response = {
+                let mut shared = shared.lock().expect("server state");
+                // A token of its own, so that a client that took it would
+                // hold another one than before.
+                shared.successes += 1;
+                signed_session(
+                    issuer,
+                    body,
+                    shared.clock,
+                    lifetime,
+                    shared.successes,
+                    Vec::new(),
+                    &unsigned,
+                )
+                .0
+            };
+            write_response(&mut stream, status, &response);
+        }
+        Reply::Refusal(refusal) => {
+            let (clock, n) = {
+                let shared = shared.lock().expect("server state");
+                (shared.clock, shared.requests.len())
+            };
+            let response = signed_refusal(issuer, body, clock, n, &refusal);
+            write_response(&mut stream, refusal.status, &response);
         }
         Reply::Error { status, error } => {
             let response = object(&[("status", "failed".into()), ("error", error.into())]);
@@ -284,7 +376,9 @@ fn answer(
     }
 }
 
-/// The success body for the request `body` and the session token in it.
+/// The body with a signed session for the request `body`, and the session
+/// token in it. `unsigned` are the members of the answer before `payload`:
+/// `status` `success` in the server's.
 fn signed_session(
     issuer: &Issuer,
     body: &Value,
@@ -292,6 +386,7 @@ fn signed_session(
     lifetime: i64,
     n: u64,
     more: Vec<(&'static str, Value)>,
+    unsigned: &[(&'static str, Value)],
 ) -> (String, String) {
     let expires_in = clock + lifetime;
     let token_json = object(&[
@@ -318,18 +413,110 @@ fn signed_session(
     fields.extend(more);
     let payload = STANDARD.encode(object(&fields));
     let signature = STANDARD.encode(issuer.signing_key.sign(payload.as_bytes()).to_bytes());
-    let response = object(&[
-        ("status", "success".into()),
+    let mut answer: Vec<(&str, Value)> = unsigned.to_vec();
+    answer.extend([
         ("payload", payload.into()),
         ("signature", signature.into()),
         ("keyId", issuer.key_id.as_str().into()),
     ]);
-    (response, token)
+    (object(&answer), token)
+}
+
+/// The body of the refusal `refusal` to the request `body`, the server's
+/// `n`th request.
+fn signed_refusal(
+    issuer: &Issuer,
+    body: &Value,
+    clock: i64,
+    n: usize,
+    refusal: &Refusal,
+) -> String {
+    let license_key = refusal
+        .license_key
+        .as_deref()
+        .unwrap_or(&issuer.license_key);
+    // The members as JSON text, so that `raw_message` can be any text.
+    let text = |value: &str| Value::from(value).to_string();
+    let mut members: Vec<(&str, String)> = vec![
+        ("status", text("failed")),
+        ("error", text(&refusal.signed_error)),
+    ];
+    match (refusal.raw_message, &refusal.message) {
+        (Some(raw), _) => members.push(("message", raw.to_string())),
+        (None, Some(message)) => members.push(("message", text(message))),
+        (None, None) => {}
+    }
+    members.extend([
+        ("appId", text(&issuer.app_id)),
+        ("licenseKey", text(license_key)),
+        ("hwid", body["hwid"].to_string()),
+    ]);
+    // A request without a nonce gets a payload without one, as the server's.
+    if let Some(nonce) = body.get("nonce") {
+        members.push(("nonce", nonce.to_string()));
+    }
+    members.extend([
+        ("timestamp", text(&iso(clock))),
+        ("requestId", text(&format!("scenario-refusal-{n}"))),
+    ]);
+    for (name, change) in &refusal.edit {
+        change_member(&mut members, name, change.as_ref().map(Value::to_string));
+    }
+
+    let payload = STANDARD.encode(raw_object(&members));
+    let signing_key = refusal.signing_key.as_ref().unwrap_or(&issuer.signing_key);
+    let signature = STANDARD.encode(signing_key.sign(payload.as_bytes()).to_bytes());
+    let payload = match &refusal.message_after_signing {
+        None => payload,
+        Some(message) => {
+            change_member(&mut members, "message", Some(text(message)));
+            STANDARD.encode(raw_object(&members))
+        }
+    };
+
+    let mut answer: Vec<(&str, String)> = refusal
+        .unsigned
+        .iter()
+        .map(|(name, value)| (*name, value.to_string()))
+        .collect();
+    answer.extend([
+        ("payload", text(&payload)),
+        ("signature", text(&signature)),
+        ("keyId", text(&issuer.key_id)),
+    ]);
+    for (name, change) in &refusal.outer {
+        change_member(&mut answer, name, change.as_ref().map(Value::to_string));
+    }
+    raw_object(&answer)
+}
+
+/// Sets the member `name` to the JSON text `change` (in its place, or at the
+/// end when it is new), or removes it for `None`.
+fn change_member<'a>(members: &mut Vec<(&'a str, String)>, name: &'a str, change: Option<String>) {
+    let at = members.iter().position(|(member, _)| *member == name);
+    match (at, change) {
+        (Some(at), Some(value)) => members[at].1 = value,
+        (None, Some(value)) => members.push((name, value)),
+        (Some(at), None) => {
+            members.remove(at);
+        }
+        (None, None) => {}
+    }
 }
 
 /// A JSON object with its keys in this order (`serde_json` sorts them).
 fn object(fields: &[(&str, Value)]) -> String {
-    let members: Vec<String> = fields
+    let members: Vec<(&str, String)> = fields
+        .iter()
+        .map(|(name, value)| (*name, value.to_string()))
+        .collect();
+    raw_object(&members)
+}
+
+/// A JSON object of members whose values are JSON text already, in this
+/// order.
+fn raw_object(members: &[(&str, String)]) -> String {
+    let members: Vec<String> = members
         .iter()
         .map(|(name, value)| format!("{}:{value}", Value::from(*name)))
         .collect();

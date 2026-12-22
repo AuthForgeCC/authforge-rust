@@ -23,6 +23,8 @@ const CODE: &str = "app_secret_required";
 const MESSAGE: &str = "app_secret_required: this app requires its app secret and the request sent none. Give the client the app secret, or stop requiring it in the AuthForge dashboard: the app's Settings, General, App secret requirement";
 
 const VALIDATE_KEYS: [&str; 4] = ["appId", "hwid", "licenseKey", "nonce"];
+/// What a renewal sends beside the keys of a login: the session it renews.
+const RENEWAL_ONLY_KEYS: [&str; 1] = ["sessionToken"];
 const SELF_BAN_KEYS: [&str; 7] = [
     "appId",
     "blacklistHwid",
@@ -185,6 +187,16 @@ fn sorted_with<'a>(keys: &[&'a str], extra: &[&'a str]) -> Vec<&'a str> {
     all
 }
 
+/// `keys` for the request at `index` of [`five_requests`]: as they are for
+/// the login and the validate-only call, with the session token for the
+/// renewal (index 2).
+fn keys_at<'a>(index: usize, keys: &[&'a str]) -> Vec<&'a str> {
+    match index {
+        2 => sorted_with(keys, &RENEWAL_ONLY_KEYS),
+        _ => keys.to_vec(),
+    }
+}
+
 /// The five requests that can carry the app secret, in this order: login,
 /// `validate_license`, a renewal, `self_ban` before a session and
 /// `activate_offline`.
@@ -206,6 +218,7 @@ fn five_requests_with(
     }
     session.server.script(vec![Reply::success(3600)]);
     session.client.login(LICENSE_KEY).expect("login");
+    let login_token = session.server.last_token().expect("the login's token");
     session.server.script(vec![Reply::success(3600)]);
     session
         .client
@@ -218,6 +231,9 @@ fn five_requests_with(
     let (keep_checking, renewal) = session.tick(vec![Reply::success(3600)]);
     assert!(keep_checking);
     assert!(session.client.is_authenticated());
+    // The renewal shows the session it renews: the login's, not the one the
+    // validate-only call was answered with.
+    assert_eq!(renewal[0].body["sessionToken"], login_token.as_str());
     requests.extend(renewal);
 
     // Logged out, so the self-ban takes the request without a session.
@@ -277,10 +293,10 @@ fn without_a_secret_the_five_requests_carry_no_app_secret_key() {
                 Some(_) => sorted_with(&VALIDATE_KEYS, &["ttlSeconds"]),
                 None => VALIDATE_KEYS.to_vec(),
             };
-            for request in &requests[..3] {
+            for (index, request) in requests[..3].iter().enumerate() {
                 assert_eq!(
                     body_keys(request),
-                    validate_keys,
+                    keys_at(index, &validate_keys),
                     "{label}: {}",
                     request.path
                 );
@@ -317,10 +333,10 @@ fn with_a_secret_the_five_requests_carry_it_as_before() {
                 Some(_) => sorted_with(&VALIDATE_KEYS, &["appSecret", "ttlSeconds"]),
                 None => sorted_with(&VALIDATE_KEYS, &["appSecret"]),
             };
-            for request in &requests[..3] {
+            for (index, request) in requests[..3].iter().enumerate() {
                 assert_eq!(
                     body_keys(request),
-                    validate_keys,
+                    keys_at(index, &validate_keys),
                     "{label}: {}",
                     request.path
                 );
@@ -361,7 +377,7 @@ fn the_app_version_is_sent_with_login_validate_renewal_and_activation() {
             };
             assert_eq!(
                 body_keys(request),
-                sorted_with(&VALIDATE_KEYS, extra),
+                keys_at(index, &sorted_with(&VALIDATE_KEYS, extra)),
                 "{}",
                 request.path
             );
@@ -414,6 +430,7 @@ fn the_serialised_bodies_differ_only_in_the_app_secret_member() {
             license_key: "k",
             hwid: "h",
             nonce: "n",
+            session_token: None,
             ttl_seconds: None,
             app_version: None,
         })
@@ -426,6 +443,29 @@ fn the_serialised_bodies_differ_only_in_the_app_secret_member() {
     assert_eq!(
         json(&validate, None),
         r#"{"appId":"a","hwid":"h","licenseKey":"k","nonce":"n"}"#
+    );
+
+    // A renewal is the same body with the session token it renews.
+    let renew = |app_secret| {
+        serde_json::to_value(ValidateRequest {
+            app_id: "a",
+            app_secret,
+            license_key: "k",
+            hwid: "h",
+            nonce: "n",
+            session_token: Some("t"),
+            ttl_seconds: None,
+            app_version: None,
+        })
+        .expect("serialise")
+    };
+    assert_eq!(
+        json(&renew, Some("s")),
+        r#"{"appId":"a","appSecret":"s","hwid":"h","licenseKey":"k","nonce":"n","sessionToken":"t"}"#
+    );
+    assert_eq!(
+        json(&renew, None),
+        r#"{"appId":"a","hwid":"h","licenseKey":"k","nonce":"n","sessionToken":"t"}"#
     );
 
     let activate = |app_secret| {
@@ -640,7 +680,10 @@ fn a_renewal_answered_app_secret_required_ends_the_session() {
     let (keep_checking, requests) = session.tick(vec![refused()]);
     assert!(!keep_checking);
     assert_eq!(paths(&requests), ["/auth/renew"]);
-    assert_eq!(body_keys(&requests[0]), VALIDATE_KEYS);
+    assert_eq!(
+        body_keys(&requests[0]),
+        sorted_with(&VALIDATE_KEYS, &RENEWAL_ONLY_KEYS)
+    );
     assert_eq!(session.take_failures(), failure);
     // `on_heartbeat_failure` is set, so the legacy callback stays silent.
     assert!(session.take_messages().is_empty());
@@ -670,7 +713,15 @@ fn a_renewal_answered_app_secret_required_ends_the_session() {
         .as_object()
         .expect("body")
         .contains_key("appSecret"));
-    assert_eq!(body_keys(&requests[1]), VALIDATE_KEYS);
+    assert_eq!(
+        body_keys(&requests[1]),
+        sorted_with(&VALIDATE_KEYS, &RENEWAL_ONLY_KEYS)
+    );
+    // The session the check-in before it showed.
+    assert_eq!(
+        requests[1].body["sessionToken"],
+        requests[0].body["sessionToken"]
+    );
     assert_eq!(session.take_failures(), failure);
     assert_ended(&session, "online check-ins");
 

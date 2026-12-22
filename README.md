@@ -186,7 +186,7 @@ Either way, the session continues only while the app can reach AuthForge from ti
 | The session has run out (a long sleep, offline near its end), or a check-in is answered `session_expired` | `POST /auth/renew` | 1 credit, as a login |
 | Online check-ins | `POST /auth/heartbeat` on every interval, as before | 10 check-ins = 1 credit |
 
-- A renewal sends what `login()` sends (license key, HWID, a fresh nonce, `session_ttl_seconds`, the app version when set, and the app secret when the client has one), never takes a new seat, and is checked as a login response is (signature, nonce, HWID and license key). It replaces the session and both variable maps: a variable map the renewal does not carry is gone afterwards. A check-in keeps the variables it does not resend.
+- A renewal sends what `login()` sends (license key, HWID, a fresh nonce, `session_ttl_seconds`, the app version when set, and the app secret when the client has one) and the session token it renews, never takes a new seat, and is checked as a login response is (signature, nonce, HWID and license key). It replaces the session and both variable maps: a variable map the renewal does not carry is gone afterwards. A check-in keeps the variables it does not resend.
 - A device whose seat was reset loses its session at the renewal (`hwid_mismatch`); a revoked or expired license ends it with `revoked` or `expired`. Only `login()` can take a free seat again.
 - In the default mode a failed refresh or renewal is not reported while the session lasts: the next check tries again. A definitive answer ends the session and is reported. When the session has run out and its renewal fails, the session ends with `SessionExpired`.
 - With online check-ins a transient renewal failure is reported like a transient check-in failure.
@@ -203,7 +203,7 @@ Each failure a background check reports (a failed online check-in; in the defaul
 
 | Classification | Codes | What the SDK does |
 | --- | --- | --- |
-| Definitive (`is_fatal()`) | `revoked`, `expired`, `hwid_mismatch`, `blocked`, `session_expired`, `malformed_request`, `app_disabled`, `invalid_app`, `app_secret_required` (the app requires its app secret and the client has none), `signature_mismatch` (listed in `authforge::DEFINITIVE_ERROR_CODES`, which also holds the `activate_offline` codes `offline_activation_disabled`, `offline_activation_requires_perpetual`, `offline_activation_requires_seats`, `offline_activation_limit_reached` and `offline_file_rejected`, and `insecure_api_base_url`) | Clears the session (as `logout()` does) and stops background checks, then invokes the callback. `is_authenticated()` is already `false` inside it. |
+| Definitive (`is_fatal()`) | `revoked`, `expired`, `hwid_mismatch`, `blocked`, `session_expired`, `malformed_request`, `app_disabled`, `invalid_app`, `app_secret_required` (the app requires its app secret and the client has none), `signature_mismatch`, and `kill_switch` and `signed_out` from a [signed refusal](#kill-switch-and-sign-out-everywhere) (listed in `authforge::DEFINITIVE_ERROR_CODES`, which also holds the `activate_offline` codes `offline_activation_disabled`, `offline_activation_requires_perpetual`, `offline_activation_requires_seats`, `offline_activation_limit_reached` and `offline_file_rejected`, and `insecure_api_base_url`) | Clears the session (as `logout()` does) and stops background checks, then invokes the callback. `is_authenticated()` is already `false` inside it. |
 | Transient (`is_transient()`) | Everything else: `network_error`, `timeout`, `rate_limited`, `system_error`, `no_credits`, `demo_quota_exceeded`, `app_burn_cap_reached`, `bad_request`, `invalid_key`, every `http_error_N`, `invalid_json_response`, `unexpected_response`, and any code this SDK version doesn't know | Keeps the session, invokes the callback, and checks again at the next interval. After the session's lifetime is over, a transient failure renews the session (with `auto_renew`); if the renewal fails too, or without `auto_renew`, it is reported as `SessionExpired` instead (definitive). |
 
 On check-ins, `hwid_mismatch` means this HWID is no longer bound to the license (for example after an HWID reset in the dashboard), and `blocked` means the HWID or IP is blacklisted, or isn't on the app's whitelist. A failed check-in only counts as a server verdict when its body is a JSON object with `"status": "failed"` and a non-empty `error`; any other failure body is the transient `unexpected_response`. `authforge::is_transient_error_code(code)` applies the same classification to a code string.
@@ -463,6 +463,60 @@ let client = AuthForgeClient::new(config).with_message_state_path("");
 
 With your own file the SDK writes nothing in the default folder; it creates the file, and its folder if it is missing. Without a file, a show-once message is delivered once per start.
 
+## Kill switch and sign out everywhere
+
+Two things you do in the dashboard reach a running copy of your app as a refusal that AuthForge signs:
+
+- **The kill switch** (the app's Settings, Danger zone; also the Developer API and the CLI) switches the app off for everyone who runs it, with an optional message of up to 200 characters for them. While it is on, every `login()`, `validate_license()`, renewal, check-in and `activate_offline()` fails with the code `kill_switch`.
+- **Sign out everywhere** on a license ends the sessions that were issued before it. Their next check-in or renewal fails with `signed_out`. The license stays active, and a new `login()` works.
+
+```rust
+use authforge::{AuthForgeClient, AuthForgeConfig, AuthForgeError};
+
+let client = AuthForgeClient::new(AuthForgeConfig {
+    app_id: "YOUR_APP_ID".into(),
+    public_key: "YOUR_PUBLIC_KEY".into(),
+    // Runs on the background thread: hand the notice to your UI thread.
+    on_heartbeat_failure: Some(Box::new(|err: &AuthForgeError| match err {
+        AuthForgeError::KillSwitch(_) => {
+            // Your text from the dashboard, or None when you wrote none. Plain text.
+            show_notice(
+                err.kill_switch_message()
+                    .unwrap_or("This app is not available at the moment."),
+            );
+            request_shutdown(); // your decision: the SDK does not end the process
+        }
+        AuthForgeError::SignedOut => show_login(), // the license is still active
+        _ => {} // every other failure, as before
+    })),
+    ..Default::default()
+});
+
+// A login while the switch is on fails the same way.
+if let Err(err) = client.login(license_key) {
+    if err.code() == "kill_switch" {
+        show_notice(
+            err.kill_switch_message()
+                .unwrap_or("This app is not available at the moment."),
+        );
+    }
+}
+```
+
+Both codes are definitive (`err.is_fatal()`): the session is cleared before the callback runs, and `is_authenticated()` is `false`. **The SDK does not close your app**, as with every other failure: the Rust SDK never ends the process. `login()`, `validate_license()` and `activate_offline()` return the error; a background check passes it to `on_heartbeat_failure`, or its `Display` text to `on_failure` when only that one is set. The error is `AuthForgeError::KillSwitch(Option<String>)` or `AuthForgeError::SignedOut`. `err.kill_switch_message()` is your text alone (`None` when you wrote none, and for every other error), and `err.to_string()` is `kill_switch`, followed by your text when there is one (`kill_switch: <your text>`).
+
+**When it arrives:**
+
+| Mode | The app learns of it |
+|---|---|
+| Default (grace period) | At the next `login()`, or when the session is refreshed or renewed: at most one session lifetime later (24 hours by default, 1 hour to 7 days with `session_ttl_seconds`) |
+| Online check-ins (`online_heartbeat: true`) | At the next check-in: within one `heartbeat_interval` (15 minutes by default) |
+| Offline license file (`login_from_file()`) | Never: the app makes no request |
+
+**What the SDK checks.** It reports `kill_switch` and `signed_out` only from a refusal whose Ed25519 signature verifies with your public key and whose signed content names this app, this license, this device and the nonce of this very request. An answer that looks like one but does not pass (changed on the way, recorded from an earlier request or another device, or the bare code with no signature) is `unexpected_response`, a transient code: it is treated like a failed connection and ends no session. Other refusals (`revoked`, `app_disabled` for a paused app, ...) are not signed by the server yet and are taken as before. A message that holds half of an emoji (half a surrogate pair) cannot be read by this SDK's JSON parser, so a refusal with such a message is `unexpected_response` as well; the server refuses such a message when it is saved, so this needs a message stored before that check existed.
+
+A renewal sends the session token it renews, so that a device that logged in after a sign-out keeps renewing. SDKs before 3.2.0 see the two refusals as `app_disabled` and `session_expired`.
+
 ## Migrating from HeartbeatMode
 
 `AuthForgeConfig.heartbeat_mode` and the `HeartbeatMode` enum are deprecated. The old field still works but emits deprecation warnings. If both fields are set, either one enables online check-ins: `HeartbeatMode::Server` is not overridden by `online_heartbeat: false`.
@@ -551,10 +605,14 @@ Errors are returned as `AuthForgeError`, including:
 - `MalformedRequest` (`malformed_request`)
 - `SystemError`
 - `SignatureMismatch` (the response was not signed by a configured public key, or it is a signed `/auth/validate` response for a different HWID or license key than the request)
+- `KillSwitch(Option<String>)` (`kill_switch`: you switched the app off for its users; the value is your message for them, also `err.kill_switch_message()`. See [Kill switch and sign out everywhere](#kill-switch-and-sign-out-everywhere))
+- `SignedOut` (`signed_out`: "sign out everywhere" on the license ended this session; a new `login()` works)
 - `NetworkError(String)` (`code()` is `network_error`, `timeout` or `invalid_json_response`)
 - `Other(String)` (the `offline_activation_*` codes, unknown server codes, and SDK codes such as `http_error_502`, `unexpected_response`, `offline_file_rejected`, `file_write_failed`, `nonce_generation_failed` or `insecure_api_base_url`)
 
-`err.code()` returns the machine-readable code for any variant, `err.to_string()` its `Display` form (the code, followed by a detail for `NetworkError`, `Other` and `AppSecretRequired`), and `err.is_transient()` / `err.is_fatal()` its classification (see [Background check failures](#background-check-failures)). `AuthForgeError` implements `std::error::Error`. It is `#[non_exhaustive]`, so a `match` on it needs a `_ =>` arm; later minor releases may add variants for new server codes.
+`err.code()` returns the machine-readable code for any variant, `err.to_string()` its `Display` form (the code, followed by a detail for `NetworkError`, `Other` and `AppSecretRequired`, and by your message for a `KillSwitch` that has one), `err.kill_switch_message()` the kill switch's message alone, and `err.is_transient()` / `err.is_fatal()` its classification (see [Background check failures](#background-check-failures)). `AuthForgeError` implements `std::error::Error`. It is `#[non_exhaustive]`, so a `match` on it needs a `_ =>` arm; later minor releases may add variants for new server codes.
+
+`KillSwitch` and `SignedOut` come only from a refusal the server signed for the request at hand. An answer that carries `kill_switch` or `signed_out` without a valid signature is `unexpected_response` (transient).
 
 A rate limit has two variants and one code. When the server says which limit was hit and when its one-minute window ends, the failure is `RateLimitedWithDetail(message)`, and `err.to_string()` is for example `rate_limited: this license was checked more than 20 times in the last minute; retry in 37 seconds`. Without that (an older server) it is `RateLimited`, and `err.to_string()` is `rate_limited`. Both have the code `rate_limited` and are transient, so handle a rate limit with `err.code() == "rate_limited"` (or match both variants) and show `err.to_string()`. The explanation comes from the server's unsigned answer and is for display only: the SDK decides nothing from it, and your app should not either.
 

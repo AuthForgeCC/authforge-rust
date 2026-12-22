@@ -3,13 +3,13 @@
 //! new client and a new scripted server per scenario, the SDK's clocks moved
 //! through the test seam, `tick` running one background check
 //! synchronously, and every step's requests, login result,
-//! `is_authenticated`, variables, update window and reported failures
-//! checked. A scenario whose config has `withoutAppSecret: true` gets a
+//! `is_authenticated`, variables, update window, reported failures and
+//! kill switch message checked. A scenario whose config has `withoutAppSecret: true` gets a
 //! client with no app secret; a request's `absent` keys are checked against
 //! the keys of the JSON body as it was sent, so a key sent empty or `null`
 //! fails too.
 
-use super::session_test_server::{test_client, FakeClocks, Issuer, Reply, ScriptedServer};
+use super::session_test_server::{test_client, FakeClocks, Issuer, Refusal, Reply, ScriptedServer};
 use super::*;
 use ed25519_dalek::SigningKey;
 use std::collections::HashSet;
@@ -38,6 +38,33 @@ fn reply(entry: &Value) -> Reply {
             u16::try_from(entry["status"].as_u64().expect("status")).expect("an HTTP status"),
             text(&entry["error"]),
         ),
+        // A refusal the server signed, or one of the two forgeries of it.
+        "refusal" => {
+            let mut refusal = Refusal {
+                status: u16::try_from(entry["status"].as_u64().expect("status"))
+                    .expect("an HTTP status"),
+                unsigned: vec![
+                    ("status", "failed".into()),
+                    ("error", entry["error"].clone()),
+                ],
+                message: entry
+                    .get("message")
+                    .map(|message| text(message).to_string()),
+                ..Refusal::signed(text(&entry["signedError"]))
+            };
+            match entry.get("forge").map(text) {
+                None => {}
+                Some("message") => {
+                    refusal.message_after_signing =
+                        Some("Install the update from attacker.example.".to_string());
+                }
+                Some("nonce") => refusal
+                    .edit
+                    .push(("nonce", Some("0123456789abcdeffedcba9876543210".into()))),
+                Some(forge) => panic!("unknown forge {forge}"),
+            }
+            Reply::refusal(refusal)
+        }
         "drop" => Reply::Drop,
         kind => panic!("unknown response kind {kind}"),
     }
@@ -55,7 +82,7 @@ fn variables_value(variables: Option<HashMap<String, Value>>) -> Value {
 fn session_scenarios() {
     let vectors: Value =
         serde_json::from_str(include_str!("../session_scenario_vectors.json")).expect("vectors");
-    assert_eq!(vectors["version"], 1);
+    assert_eq!(vectors["version"], 2);
     assert_eq!(vectors["algorithm"], "ed25519");
     let seed: [u8; 32] = STANDARD
         .decode(text(&vectors["signingSeed"]))
@@ -67,24 +94,40 @@ fn session_scenarios() {
         text(&vectors["publicKey"])
     );
     let scenarios = vectors["scenarios"].as_array().expect("scenarios");
-    assert_eq!(scenarios.len(), 6);
-    assert!(
-        scenarios
-            .iter()
-            .any(|scenario| scenario["name"] == "no_app_secret"),
-        "the no_app_secret scenario"
-    );
+    assert_eq!(scenarios.len(), 8);
+    for name in [
+        "no_app_secret",
+        "kill_switch_and_sign_out",
+        "kill_switch_in_the_default_mode",
+    ] {
+        assert!(
+            scenarios.iter().any(|scenario| scenario["name"] == name),
+            "the {name} scenario"
+        );
+    }
     let mut update_window_steps = 0;
+    let mut kill_switch_steps = 0;
     for scenario in scenarios {
-        update_window_steps += run_scenario(&vectors, &seed, scenario);
+        let checked = run_scenario(&vectors, &seed, scenario);
+        update_window_steps += checked.update_window;
+        kill_switch_steps += checked.kill_switch_message;
     }
     // The four steps of `update_window` and one of `login_responses`.
     assert_eq!(update_window_steps, 5);
+    // Eight steps of `kill_switch_and_sign_out` and one of
+    // `kill_switch_in_the_default_mode`.
+    assert_eq!(kill_switch_steps, 9);
 }
 
-/// Runs one scenario and returns how many of its steps say what the SDK
-/// must report as the end of the update window.
-fn run_scenario(vectors: &Value, seed: &[u8; 32], scenario: &Value) -> usize {
+/// How many steps of a scenario say what the SDK must report as the end of
+/// the update window, and how many as the kill switch message.
+struct Checked {
+    update_window: usize,
+    kill_switch_message: usize,
+}
+
+/// Runs one scenario and returns how many of its steps checked what.
+fn run_scenario(vectors: &Value, seed: &[u8; 32], scenario: &Value) -> Checked {
     let name = text(&scenario["name"]);
     let app = &vectors["app"];
     let (app_id, app_secret, license_key) = (
@@ -108,7 +151,7 @@ fn run_scenario(vectors: &Value, seed: &[u8; 32], scenario: &Value) -> usize {
         wall,
     );
     let clocks = FakeClocks::new(wall as f64, monotonic);
-    let failures = Arc::new(Mutex::new(Vec::<String>::new()));
+    let failures = Arc::new(Mutex::new(Vec::<AuthForgeError>::new()));
     let recorded = Arc::clone(&failures);
     let config = &scenario["config"];
     // `withoutAppSecret: true`: a client with no app secret (the empty
@@ -135,10 +178,7 @@ fn run_scenario(vectors: &Value, seed: &[u8; 32], scenario: &Value) -> usize {
                 .expect("heartbeatInterval"),
             auto_renew: config["autoRenew"].as_bool().expect("autoRenew"),
             on_heartbeat_failure: Some(Box::new(move |err: &AuthForgeError| {
-                recorded
-                    .lock()
-                    .expect("failures")
-                    .push(err.code().to_string());
+                recorded.lock().expect("failures").push(err.clone());
             })),
             ..Default::default()
         },
@@ -148,7 +188,10 @@ fn run_scenario(vectors: &Value, seed: &[u8; 32], scenario: &Value) -> usize {
 
     let mut first_hwid: Option<String> = None;
     let mut nonces: HashSet<String> = HashSet::new();
-    let mut update_window_steps = 0;
+    let mut checked = Checked {
+        update_window: 0,
+        kill_switch_message: 0,
+    };
     for (index, step) in scenario["steps"]
         .as_array()
         .expect("steps")
@@ -285,7 +328,7 @@ fn run_scenario(vectors: &Value, seed: &[u8; 32], scenario: &Value) -> usize {
             );
         }
         if let Some(wanted) = expect.get("updatesUntil") {
-            update_window_steps += 1;
+            checked.update_window += 1;
             // The accessor, and the session data it reads.
             assert_eq!(
                 client.get_updates_until().as_deref(),
@@ -308,12 +351,46 @@ fn run_scenario(vectors: &Value, seed: &[u8; 32], scenario: &Value) -> usize {
                 .iter()
                 .map(text)
                 .collect();
+            let failures = failures.lock().expect("failures");
+            let codes: Vec<&str> = failures.iter().map(AuthForgeError::code).collect();
+            assert_eq!(codes, wanted, "{label}: failures");
+        }
+        if let Some(wanted) = expect.get("killSwitchMessage") {
+            checked.kill_switch_message += 1;
+            // The failure the step reported: the login's, or the last one
+            // the failure callback received. This SDK has no last-failure
+            // accessor; the error is where the message is.
+            let failures = failures.lock().expect("failures");
+            let reported = match &login {
+                Some(result) => result.as_ref().err(),
+                None => failures.last(),
+            }
+            .unwrap_or_else(|| panic!("{label}: the step reported no failure"));
             assert_eq!(
-                *failures.lock().expect("failures"),
-                wanted,
-                "{label}: failures"
+                reported.kill_switch_message(),
+                wanted.as_str(),
+                "{label}: killSwitchMessage of {reported:?}"
             );
+            // The variant holds it only for the kill switch, and the text of
+            // the failure is the code followed by it.
+            match wanted.as_str() {
+                Some(message) => {
+                    assert!(
+                        matches!(reported, AuthForgeError::KillSwitch(Some(text)) if text == message),
+                        "{label}: {reported:?}"
+                    );
+                    assert_eq!(
+                        reported.to_string(),
+                        format!("kill_switch: {message}"),
+                        "{label}"
+                    );
+                }
+                None => assert!(
+                    !matches!(reported, AuthForgeError::KillSwitch(Some(_))),
+                    "{label}: {reported:?}"
+                ),
+            }
         }
     }
-    update_window_steps
+    checked
 }

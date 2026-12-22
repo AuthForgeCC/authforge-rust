@@ -460,6 +460,8 @@ fn a_refresh_answered_session_expired_renews() {
 fn the_default_mode_renews_a_session_that_has_run_out() {
     for ttl_seconds in [None, Some(7_200)] {
         let session = Session::logged_in(3600, |config| config.session_ttl_seconds = ttl_seconds);
+        let login_token = session.token();
+        assert!(login_token.is_some());
         session.advance(3_600);
         assert!(!session.client.is_authenticated());
         let (keep_checking, requests) = session.tick(vec![Reply::Success {
@@ -475,7 +477,26 @@ fn the_default_mode_renews_a_session_that_has_run_out() {
         assert_eq!(body["licenseKey"], LICENSE_KEY);
         assert_eq!(body["hwid"], HWID);
         assert!(body["nonce"].as_str().is_some_and(|nonce| nonce.len() >= 8));
-        assert!(!body.contains_key("sessionToken"));
+        // The session being renewed, although its lifetime has run out.
+        assert_eq!(
+            body.get("sessionToken").and_then(Value::as_str),
+            login_token.as_deref()
+        );
+        assert_eq!(requests[0].last_token, login_token);
+        let mut keys: Vec<&str> = body.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        let mut wanted = vec![
+            "appId",
+            "appSecret",
+            "hwid",
+            "licenseKey",
+            "nonce",
+            "sessionToken",
+        ];
+        if ttl_seconds.is_some() {
+            wanted.push("ttlSeconds");
+        }
+        assert_eq!(keys, wanted);
         assert_eq!(body.get("ttlSeconds").and_then(Value::as_u64), ttl_seconds);
         assert!(session.take_failures().is_empty());
         assert!(session.client.is_authenticated());

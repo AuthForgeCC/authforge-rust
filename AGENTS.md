@@ -150,11 +150,11 @@ For Telegram/Discord bot flows, prefer immutable IDs (`tg:<user_id>`, `discord:<
 
 ## Error codes the server can return
 
-Full set: invalid_app, app_secret_required, invalid_key, expired, revoked, hwid_mismatch, no_credits, app_burn_cap_reached, blocked, rate_limited, replay_detected, app_disabled, session_expired, revoke_requires_session, bad_request, malformed_request, system_error
+Full set: invalid_app, app_secret_required, invalid_key, expired, revoked, hwid_mismatch, no_credits, app_burn_cap_reached, blocked, rate_limited, replay_detected, app_disabled, session_expired, revoke_requires_session, bad_request, malformed_request, system_error, and kill_switch and signed_out (only inside a refusal the server signed)
 
 `activate_offline` only: offline_activation_disabled, offline_activation_requires_perpetual, offline_activation_requires_seats, offline_activation_limit_reached (all fatal). The SDK adds `offline_file_rejected` (fatal; the returned file failed local verification, reason in the message), `file_write_failed` (transient) and uses `unexpected_response` (transient) for a success without a file.
 
-(Maps to `AuthForgeError` variants; `app_secret_required` maps to `AppSecretRequired`, `bad_request` to `BadRequest` and `malformed_request` to `MalformedRequest`, while the `offline_activation_*` codes and unknown strings map to `AuthForgeError::Other(code)`. The enum is `#[non_exhaustive]`: a `match` on it needs a `_ =>` arm. `err.code()` returns the code string for every variant.)
+(Maps to `AuthForgeError` variants; `app_secret_required` maps to `AppSecretRequired`, `bad_request` to `BadRequest`, `malformed_request` to `MalformedRequest`, `kill_switch` to `KillSwitch(Option<String>)` and `signed_out` to `SignedOut`, while the `offline_activation_*` codes and unknown strings map to `AuthForgeError::Other(code)`. The enum is `#[non_exhaustive]`: a `match` on it needs a `_ =>` arm. `err.code()` returns the code string for every variant.)
 
 Notes:
 - `replay_detected` comes from `/auth/validate` and `/auth/renew` (a renewal runs validate's checks), never from `/auth/heartbeat`. `rate_limited` can be returned by `/auth/validate`, `/auth/renew` (validate's limits) and `/auth/heartbeat` (heartbeat is license-limited at 6/min and has no app-layer IP limit).
@@ -162,12 +162,13 @@ Notes:
 - On check-ins, `hwid_mismatch` means this HWID is no longer bound to the license (for example after an HWID reset), and `blocked` means the HWID or IP is blacklisted or not on the app's whitelist.
 - `signature_mismatch` (`AuthForgeError::SignatureMismatch`, SDK code, fatal) means the response was not signed by a configured public key, or it is a signed `/auth/validate`, `/auth/renew` or `/auth/heartbeat` response for a different HWID or license key than this client's.
 - `app_secret_required` (`AuthForgeError::AppSecretRequired`, fatal) means the app requires its app secret and the client sent none: set `app_secret`, or the app owner stops requiring it in the dashboard (the app's Settings, General, "App secret requirement"). `err.code()` is exactly `app_secret_required`; `err.to_string()` is the code followed by what to change (`app_secret_required: this app requires its app secret and the request sent none. Give the client the app secret, or stop requiring it in the AuthForge dashboard: the app's Settings, General, App secret requirement`), and that is also what the legacy `on_failure` callback receives for a background failure. It is never retried, and a renewal answered with it ends the session. An AuthForge backend from before this setting answers a request without the secret `bad_request`.
+- `kill_switch` (`AuthForgeError::KillSwitch`: the app's owner switched the app off for its users) and `signed_out` (`AuthForgeError::SignedOut`: "sign out everywhere" on the license; a new `login()` works) are reported only from a refusal the server signed for this very request. Both are definitive. `err.kill_switch_message()` is the owner's text for the app's users, or `None`; `err.to_string()` is `kill_switch`, followed by that text when there is one. An answer that carries either code without a valid signature is `unexpected_response` (transient) and ends no session.
 
 ## Background check failures
 
 | Classification | Codes | SDK behavior |
 |----------------|-------|--------------|
-| Definitive (`err.is_fatal()`) | `revoked`, `expired`, `hwid_mismatch`, `blocked`, `session_expired`, `malformed_request`, `app_disabled`, `invalid_app`, `app_secret_required`, `signature_mismatch` (`authforge::DEFINITIVE_ERROR_CODES`, which also lists the `activate_offline` codes `offline_activation_disabled`, `offline_activation_requires_perpetual`, `offline_activation_requires_seats`, `offline_activation_limit_reached`, `offline_file_rejected`, and `insecure_api_base_url`) | Clears the session (as `logout()`), stops background checks, then invokes the callback |
+| Definitive (`err.is_fatal()`) | `revoked`, `expired`, `hwid_mismatch`, `blocked`, `session_expired`, `malformed_request`, `app_disabled`, `invalid_app`, `app_secret_required`, `signature_mismatch`, `kill_switch`, `signed_out` (`authforge::DEFINITIVE_ERROR_CODES`, which also lists the `activate_offline` codes `offline_activation_disabled`, `offline_activation_requires_perpetual`, `offline_activation_requires_seats`, `offline_activation_limit_reached`, `offline_file_rejected`, and `insecure_api_base_url`) | Clears the session (as `logout()`), stops background checks, then invokes the callback |
 | Transient (`err.is_transient()`) | Everything else, including `network_error`, `timeout`, `rate_limited`, `system_error`, `no_credits`, `demo_quota_exceeded`, `app_burn_cap_reached`, `bad_request`, `invalid_key`, `http_error_N`, `invalid_json_response`, `unexpected_response` and unknown codes | Keeps the session, invokes the callback, checks again next interval; after the session's lifetime is over it renews the session (with `auto_renew`), and becomes `SessionExpired` if that fails or without `auto_renew`. In the default mode transient failures are not reported at all |
 
 A failed check-in is a server verdict only when the body is a JSON object with `"status": "failed"` and a non-empty `error`; anything else is the transient `unexpected_response`. Local session expiry (a session that ran out and could not be renewed, or ran out with `auto_renew: false`) reports `SessionExpired`, like the server's `session_expired`; `Expired` means the server returned `expired` (the license has expired). `authforge::is_transient_error_code(code)` classifies a code string.
@@ -218,6 +219,22 @@ if client.login(license_key).is_ok() && client.is_update_required() == Some(true
 ```
 
 `with_on_message` gets each message once per client, before the login call returns or from a background check. The SDK remembers delivered show-once messages in a file of its own in the user's data folder; `with_message_state_path` names another one, and `with_message_state_path("")` writes none. `get_app_messages()` lists all current ones. `is_update_required()` is `None` when the SDK cannot tell (no session, or `with_app_version` missing or not one to four whole numbers joined by dots); do not treat that as outdated.
+
+### Kill switch (only when asked)
+
+The app's owner can switch the app off for everyone in the dashboard, with a short message. The SDK reports it; the app decides what to do:
+
+```rust
+on_heartbeat_failure: Some(Box::new(move |err: &AuthForgeError| {
+    if err.code() == "kill_switch" {
+        let text = err.kill_switch_message().unwrap_or("This app is not available at the moment.");
+        let _ = notices.send(text.to_string()); // the UI shows it as plain text
+        let _ = shutdown.send(()); // the SDK never ends the process for this
+    }
+})),
+```
+
+It arrives at the next `login()`, refresh or renewal in the default mode (at most one session lifetime later), and within one `heartbeat_interval` with `online_heartbeat: true`. An offline file never learns of it. `login()`, `validate_license()` and `activate_offline()` return the same error.
 
 ### Graceful shutdown
 
@@ -310,6 +327,8 @@ let client = AuthForgeClient::new(AuthForgeConfig {
 
 ## Do NOT
 
+- Do not render `err.kill_switch_message()` as HTML or Markdown, and do not exit before the user has seen it: it is plain text the app's owner wrote for them
+- Do not treat `unexpected_response` as the kill switch: an answer that claims `kill_switch` without a valid signature is a transient failure, and the SDK keeps the session
 - Do not render a message's `title` or `body` as HTML or Markdown: they are plain text
 - Do not end the app because of `is_update_required()` unless the user asks for that; the usual reading is a notice with a way to update
 - Do not add the app secret to a build whose app does not require it; leave `app_secret` empty (`Default` already does). The app ID and the public key are not secrets, and the build then contains nothing secret. Ask the user whether their app requires the app secret (a new app does not; dashboard: the app's Settings, General, "App secret requirement") instead of guessing
@@ -339,7 +358,9 @@ The HWID is `sha256("authforge-hwid-v2|" + app_id + "|" + machine_id)` (lowercas
 
 ## Session scenario vectors
 
-`session_scenario_vectors.json` is generated by `authforge-node/generate_session_scenario_vectors.mjs`; `cargo test` runs its six scenarios (`src/session_scenario_tests.rs`); a scenario with `withoutAppSecret: true` gets a client with no app secret. Regenerating it means copying the file unmodified into all six SDK repos in the same change.
+`session_scenario_vectors.json` is generated by `authforge-node/generate_session_scenario_vectors.mjs`; `cargo test` runs its eight scenarios (`src/session_scenario_tests.rs`); a scenario with `withoutAppSecret: true` gets a client with no app secret. Regenerating it means copying the file unmodified into all six SDK repos in the same change.
+
+`signed_failure_vectors.json` holds the signed refusals of the kill switch and of "sign out everywhere". It is the platform's `tests/fixtures/signed-failure-vectors.json`, copied unmodified into all six SDK repos; `src/signed_refusal_tests.rs` reads every case.
 
 `hwid_vectors.json` is generated by `authforge-node/generate_hwid_vectors.mjs`. Regenerating it means copying the file unmodified into all six SDK repos in the same change.
 
