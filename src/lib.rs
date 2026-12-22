@@ -3293,6 +3293,13 @@ fn map_server_error(error: &str) -> AuthForgeError {
 /// `false` only when the signed payload carries `field` as a string that
 /// differs from the value this client sent. The server echoes request values
 /// byte for byte; payloads without the field (older servers) pass.
+fn payload_echoes(payload: &SignedPayload, field: &str, sent: &str) -> bool {
+    match payload.other.get(field).and_then(Value::as_str) {
+        Some(echoed) => echoed == sent,
+        None => true,
+    }
+}
+
 /// `true` when the signed payload is a JSON object whose own `status` is the
 /// text `failed`: a refusal the server signed, not a session.
 fn signed_status_is_failed(payload_bytes: &[u8]) -> bool {
@@ -3305,13 +3312,6 @@ fn signed_status_is_failed(payload_bytes: &[u8]) -> bool {
                 .map(|status| status.trim().eq_ignore_ascii_case("failed"))
         })
         .unwrap_or(false)
-}
-
-fn payload_echoes(payload: &SignedPayload, field: &str, sent: &str) -> bool {
-    match payload.other.get(field).and_then(Value::as_str) {
-        Some(echoed) => echoed == sent,
-        None => true,
-    }
 }
 
 fn is_success_status(status: &Value) -> bool {

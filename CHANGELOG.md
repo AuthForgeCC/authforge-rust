@@ -11,7 +11,7 @@
 
 ### Fixes
 
-- **A refusal that the server signed is never a session.** A refusal such as the kill switch's says `"status":"failed"` inside its signed payload. `login()`, `validate_license()`, a renewal and a check-in now refuse such a payload with `unexpected_response`, whatever the unsigned `status` beside the payload says: that one can be changed on the way. Such an answer was already refused, with `invalid_payload_json`, because it holds no session token; the refusal no longer rests on that. `unexpected_response` is a transient code, so a check-in or a renewal that gets such an answer keeps the session it has.
+- **A refusal that the server signed is never a session.** A refusal such as the kill switch's says `"status":"failed"` inside its signed payload. `login()`, `validate_license()`, a renewal and a check-in now refuse such a payload with `unexpected_response` when the unsigned `status` beside it says success: that one can be changed on the way. An answer whose unsigned `status` is `failed` is reported exactly as before. Such an answer was already refused, with `invalid_payload_json`, because it holds no session token; the refusal no longer rests on that. `unexpected_response` is a transient code, so a check-in or a renewal that gets such an answer keeps the session it has.
 
 ## 3.1.0
 
