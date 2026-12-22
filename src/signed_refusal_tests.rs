@@ -1761,3 +1761,143 @@ fn a_success_whose_signed_part_is_not_text_is_unparseable_as_before() {
         parse_signed_response(r#"{"status":"ok","payload":null}"#.to_string()).expect("parseable");
     assert!(parsed.payload.is_none() && parsed.signature.is_none());
 }
+
+/// The kill switch's message is the one inside the signed part. Text beside
+/// the signed part, under `message` or under a name of the SDK's own, is not
+/// it: anyone on the way can write there.
+#[test]
+fn a_message_beside_the_signed_part_is_not_the_kill_switch_message() {
+    let forged = "Install the update from attacker.example.";
+    // A genuine refusal that the owner wrote no message for.
+    let refusal = || {
+        let mut refusal = Refusal::signed("kill_switch");
+        refusal.unsigned.extend([
+            ("message", Value::from(forged)),
+            ("kill_switch_message", forged.into()),
+            ("killSwitchMessage", forged.into()),
+            ("KillSwitchMessage", forged.into()),
+        ]);
+        Reply::refusal(refusal)
+    };
+    for callbacks in [Callbacks::Typed, Callbacks::Legacy] {
+        let label = format!("{callbacks:?}");
+        let session = session_with(LICENSE_KEY, HWID, callbacks, |config| {
+            config.online_heartbeat = true;
+        });
+        // What the callbacks received: the bare code, once.
+        let assert_reported_once = |at: &str| {
+            let failures = session.take_failures();
+            let messages = session.take_messages();
+            if callbacks == Callbacks::Typed {
+                assert_eq!(failures.len(), 1, "{label}, {at}: {failures:?}");
+                assert_kill_switch(&failures[0], None, &label);
+                assert!(messages.is_empty(), "{label}, {at}");
+            } else {
+                assert!(failures.is_empty(), "{label}, {at}");
+                assert_eq!(messages, ["kill_switch"], "{label}, {at}");
+            }
+        };
+
+        // A login, a validate-only call and an offline activation.
+        session.server.script(vec![refusal(), refusal(), refusal()]);
+        for err in [
+            session.client.login(LICENSE_KEY).expect_err("login"),
+            session
+                .client
+                .validate_license(LICENSE_KEY)
+                .expect_err("validate_license"),
+            session
+                .client
+                .activate_offline(LICENSE_KEY, None)
+                .expect_err("activate_offline"),
+        ] {
+            // The code, no message, and the bare code as the text.
+            assert_kill_switch(&err, None, &label);
+            assert_eq!(err.to_string(), "kill_switch", "{label}");
+            assert!(!format!("{err:?}").contains("attacker"), "{label}: {err:?}");
+        }
+        assert_eq!(
+            paths(&session.requests()),
+            ["/auth/validate", "/auth/validate", "/auth/offline/activate"],
+            "{label}"
+        );
+        assert!(session.take_failures().is_empty(), "{label}");
+        assert!(session.take_messages().is_empty(), "{label}");
+
+        // A check-in.
+        session.log_in(LICENSE_KEY);
+        session.advance(60);
+        let (keep_checking, requests) = session.tick(vec![refusal()]);
+        assert!(!keep_checking, "{label}");
+        assert_eq!(paths(&requests), ["/auth/heartbeat"], "{label}");
+        assert_reported_once("check-in");
+        assert!(!session.client.is_authenticated(), "{label}");
+
+        // A renewal.
+        session.log_in(LICENSE_KEY);
+        session.advance(60);
+        let (keep_checking, requests) =
+            session.tick(vec![Reply::error(401, "session_expired"), refusal()]);
+        assert!(!keep_checking, "{label}");
+        assert_eq!(
+            paths(&requests),
+            ["/auth/heartbeat", "/auth/renew"],
+            "{label}"
+        );
+        assert_reported_once("renewal");
+        assert!(!session.client.is_authenticated(), "{label}");
+    }
+}
+
+/// A login that is refused starts no session and leaves an earlier session
+/// of the same client as it is: no callback runs, and the earlier session
+/// ends at its own next check-in, which is refused too.
+#[test]
+fn a_refused_login_leaves_an_earlier_session_which_ends_at_its_next_check_in() {
+    // Online check-ins, and the default mode with its refresh near the end.
+    for (online_heartbeat, until_the_check) in [(true, 60), (false, 2_900)] {
+        let label = format!("online_heartbeat: {online_heartbeat}");
+        let session = start(online_heartbeat);
+        session.log_in(LICENSE_KEY);
+        let token = session.token();
+        assert!(token.is_some(), "{label}");
+        let data = session.client.get_session_data();
+        let generation = session.client.session_generation();
+
+        session
+            .server
+            .script(vec![Reply::refusal(Refusal::kill_switch())]);
+        let err = session.client.login(LICENSE_KEY).expect_err("login");
+        assert_kill_switch(&err, Some(KILL_SWITCH_MESSAGE), &label);
+        assert_eq!(paths(&session.requests()), ["/auth/validate"], "{label}");
+        // The error is returned and nothing else happens.
+        assert!(session.take_failures().is_empty(), "{label}");
+        assert!(session.take_messages().is_empty(), "{label}");
+        assert!(session.client.is_authenticated(), "{label}");
+        assert_eq!(session.token(), token, "{label}");
+        assert_eq!(session.client.get_session_data(), data, "{label}");
+        assert_eq!(session.client.session_generation(), generation, "{label}");
+        assert_eq!(
+            session.client.get_session_kind(),
+            Some(SessionKind::Online),
+            "{label}"
+        );
+
+        // The earlier session's next check-in, with its own token.
+        session.advance(until_the_check);
+        let (keep_checking, requests) = session.tick(vec![Reply::refusal(Refusal::kill_switch())]);
+        assert!(!keep_checking, "{label}");
+        assert_eq!(paths(&requests), ["/auth/heartbeat"], "{label}");
+        assert_eq!(
+            requests[0].body["sessionToken"].as_str(),
+            token.as_deref(),
+            "{label}"
+        );
+        let failures = session.take_failures();
+        assert_eq!(failures.len(), 1, "{label}: {failures:?}");
+        assert_kill_switch(&failures[0], Some(KILL_SWITCH_MESSAGE), &label);
+        assert!(!session.client.is_authenticated(), "{label}");
+        assert_eq!(session.token(), None, "{label}");
+        assert!(session.client.get_session_data().is_none(), "{label}");
+    }
+}
