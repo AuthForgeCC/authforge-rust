@@ -440,6 +440,7 @@ fn signed_refusal(
     let mut members: Vec<(&str, String)> = vec![
         ("status", text("failed")),
         ("error", text(&refusal.signed_error)),
+        ("sessionToken", text("")),
     ];
     match (refusal.raw_message, &refusal.message) {
         (Some(raw), _) => members.push(("message", raw.to_string())),
