@@ -10,7 +10,7 @@
 ### Added
 
 - **The SDK reports where the HWID came from.** `login()`, `validate_license()`, a renewal and `activate_offline()` send `hwidSource` (`machine-id`, `legacy`, `override`) and, with it, `hwidRead` (`first`, `retry`, `late`: which read gave the machine id) or `hwidFallbackReason` and `hwidFallbackAddress` (why the SDK fell back, as one word of a fixed list, and whether the fingerprint has a network address). The values are fixed words: no text, path or address. AuthForge records them in the app's auth log, the dashboard marks a device that is on a fallback ID, and nothing is decided from them. A check-in and `self_ban()` do not send them. Nothing changes in the SDK's API, and an older AuthForge backend ignores the fields.
-- The shared vectors cover it: `hwid_vectors.json` is version 3 with a `report` section, a check-in in `session_scenario_vectors.json` must not carry the report, and the request of `self_serve_activation_vectors.json` carries `hwidSource`.
+- The shared vectors cover it: `hwid_vectors.json` is version 3 with a `report` section, a check-in in `session_scenario_vectors.json` must not carry the report, and the request of `self_serve_activation_vectors.json` carries `hwidSource`. `hwid_vectors.json` also has two sections for the Python, C# and C++ SDKs, whose fallback fingerprint has a disk input: `macosDiskInput` (what is hashed for the disk on macOS) and `unusable` (the fingerprints for which those SDKs fail with `hwid_override_required`). This SDK's fingerprint has neither, so it does not read them.
 
 ## 3.2.0
 
