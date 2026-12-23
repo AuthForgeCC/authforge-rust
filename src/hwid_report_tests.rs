@@ -405,7 +405,18 @@ fn the_legacy_fingerprint_is_byte_for_byte_the_one_of_3_2_0() {
         "559df216bf48b593401c11f936ca91e60dc6449de34197c7ad9f21158654103b"
     );
 
-    // On this computer: the inputs 3.2.0 took, gathered here the same way.
+    // On this computer: the inputs 3.2.0 took, gathered here the same way,
+    // with the operating system's name written out.
+    let os = if cfg!(target_os = "windows") {
+        "windows"
+    } else if cfg!(target_os = "macos") {
+        "macos"
+    } else if cfg!(target_os = "linux") {
+        "linux"
+    } else {
+        std::env::consts::OS
+    };
+    assert_eq!(std::env::consts::OS, os);
     let host = hostname::get()
         .ok()
         .and_then(|name| name.into_string().ok())
@@ -415,7 +426,7 @@ fn the_legacy_fingerprint_is_byte_for_byte_the_one_of_3_2_0() {
         .and_then(|value| value)
         .map(|value| value.to_string())
         .unwrap_or_else(|| "unknown-mac".to_string());
-    let material = format!("{host}|{}|{mac}", std::env::consts::OS);
+    let material = format!("{host}|{os}|{mac}");
     let mut hasher = Sha256::new();
     hasher.update(material.as_bytes());
     let legacy = legacy_fingerprint();
@@ -428,6 +439,118 @@ fn the_legacy_fingerprint_is_byte_for_byte_the_one_of_3_2_0() {
             "found"
         }
     );
+}
+
+/// A host name the operating system can return and Rust cannot hold as text.
+fn host_name_that_is_not_unicode() -> std::ffi::OsString {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStringExt;
+        // `h` and a surrogate without its pair.
+        std::ffi::OsString::from_wide(&[0x0068, 0xD800])
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        std::ffi::OsString::from_vec(vec![b'h', 0xFF])
+    }
+}
+
+/// How 3.2.0 read the inputs of the fingerprint, on any computer: what the
+/// operating system answers for the network address and the host name goes
+/// in exactly as 3.2.0 took it, and a read that fails gives the fixed words.
+/// The answers are given here, so the test does not depend on whether the
+/// computer it runs on has a network address. The hashes were computed
+/// outside the SDK.
+#[test]
+fn the_inputs_of_the_legacy_fingerprint_are_read_as_3_2_0_read_them() {
+    use mac_address::MacAddress;
+    use std::ffi::OsString;
+
+    let address = MacAddress::new([0x0A, 0x00, 0x27, 0xDD, 0xEE, 0x0F]);
+    let zeros = MacAddress::new([0; 6]);
+
+    // The network address: upper-case hexadecimal, two digits for every
+    // byte, joined by colons.
+    assert_eq!(
+        legacy_mac_input(Ok::<_, ()>(Some(address))),
+        "0A:00:27:DD:EE:0F"
+    );
+    // An address of zeros is taken as it is.
+    assert_eq!(
+        legacy_mac_input(Ok::<_, ()>(Some(zeros))),
+        "00:00:00:00:00:00"
+    );
+    // No address, or a lookup that failed: the fixed word.
+    assert_eq!(legacy_mac_input(Ok::<_, ()>(None)), "unknown-mac");
+    assert_eq!(
+        legacy_mac_input(Err::<Option<MacAddress>, _>(())),
+        "unknown-mac"
+    );
+
+    // The host name: exactly as the operating system gave it.
+    for name in ["Desk-TOP 7", " host.example.COM \n", "h\u{00f6}st", ""] {
+        assert_eq!(
+            legacy_host_input(Ok::<_, ()>(OsString::from(name))),
+            name,
+            "{name:?}"
+        );
+    }
+    // A name that could not be read, or that is not Unicode: the fixed word.
+    assert_eq!(legacy_host_input(Err::<OsString, _>(())), "unknown-host");
+    assert_eq!(
+        legacy_host_input(Ok::<_, ()>(host_name_that_is_not_unicode())),
+        "unknown-host"
+    );
+
+    // The whole fingerprint from those answers, with whether it has a
+    // network address. sha256 of the text in the comment.
+    let host = || Ok::<_, ()>(OsString::from("Desk-TOP 7"));
+    // Desk-TOP 7|testos|0A:00:27:DD:EE:0F
+    let legacy = legacy_fingerprint_from(host(), "testos", Ok::<_, ()>(Some(address)));
+    assert_eq!(
+        legacy.fingerprint,
+        "72b40edb11f0392cde71d8c6dabca0f833170d3b65ded72078f3a990f156682d"
+    );
+    assert_eq!(legacy.address, "found");
+    // Desk-TOP 7|testos|00:00:00:00:00:00
+    let legacy = legacy_fingerprint_from(host(), "testos", Ok::<_, ()>(Some(zeros)));
+    assert_eq!(
+        legacy.fingerprint,
+        "f0c741b04ad5374bf8b61172cfc66720598f4315b62c305eb4f9844b7b12ac1e"
+    );
+    assert_eq!(legacy.address, "none");
+    // unknown-host|testos|unknown-mac
+    for (host, address) in [
+        (Err(()), Ok(None)),
+        (Ok(host_name_that_is_not_unicode()), Err(())),
+    ] {
+        let legacy = legacy_fingerprint_from(host, "testos", address);
+        assert_eq!(
+            legacy.fingerprint,
+            "36e7a7550bb34371005574c22a7e7c9a97a47a0a06d1f5782c18e3a2521cc033"
+        );
+        assert_eq!(legacy.address, "none");
+    }
+    // The operating system's name goes in as it is given: lower case.
+    // Desk-TOP 7|windows|..., |linux|..., |macos|...
+    for (os, fingerprint) in [
+        (
+            "windows",
+            "7adaacb3b2fa0eb19038710ba058d36e3a9897075a8c70176a6890168ea1d4eb",
+        ),
+        (
+            "linux",
+            "af3fdcebd9725dcb13eea0bbdfa3db4cf3d1459a99fe2ef6054b2bbda2495f20",
+        ),
+        (
+            "macos",
+            "3329a4fbdab5d027005a9da37e36e7bbd64294e9e829d0467c7d38b09f885af2",
+        ),
+    ] {
+        let legacy = legacy_fingerprint_from(host(), os, Ok::<_, ()>(Some(address)));
+        assert_eq!(legacy.fingerprint, fingerprint, "{os}");
+    }
 }
 
 fn hwid_vectors() -> Value {

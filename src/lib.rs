@@ -4091,6 +4091,49 @@ struct LegacyFingerprint {
 /// shows none.
 const LEGACY_UNKNOWN_MAC: &str = "unknown-mac";
 
+/// The host name input of the pre-2.0 fingerprint when the name cannot be
+/// read or is not Unicode.
+const LEGACY_UNKNOWN_HOST: &str = "unknown-host";
+
+/// The host name input of the pre-2.0 fingerprint, from what the operating
+/// system answered: the name exactly as given (no trimming, no change of
+/// case), or [`LEGACY_UNKNOWN_HOST`]. Its output must not change.
+fn legacy_host_input<E>(name: Result<std::ffi::OsString, E>) -> String {
+    name.ok()
+        .and_then(|name| name.into_string().ok())
+        .unwrap_or_else(|| LEGACY_UNKNOWN_HOST.to_string())
+}
+
+/// The network address input of the pre-2.0 fingerprint, from what the
+/// `mac_address` crate answered: the address in that crate's text form, six
+/// pairs of upper-case hexadecimal digits joined by colons
+/// (`0A:00:27:DD:EE:0F`), or [`LEGACY_UNKNOWN_MAC`] when there is none or
+/// the lookup failed. Its output must not change.
+fn legacy_mac_input<E>(address: Result<Option<mac_address::MacAddress>, E>) -> String {
+    address
+        .ok()
+        .and_then(|value| value)
+        .map(|value| value.to_string())
+        .unwrap_or_else(|| LEGACY_UNKNOWN_MAC.to_string())
+}
+
+/// The pre-2.0 fingerprint from what the operating system answered for the
+/// host name and the network address, and the name of the operating system.
+/// Everything that is done to those answers happens here, so that the tests
+/// can pin it without the computer they run on. Its output must not change.
+fn legacy_fingerprint_from<H, M>(
+    host: Result<std::ffi::OsString, H>,
+    os: &str,
+    address: Result<Option<mac_address::MacAddress>, M>,
+) -> LegacyFingerprint {
+    let host = legacy_host_input(host);
+    let mac = legacy_mac_input(address);
+    LegacyFingerprint {
+        fingerprint: legacy_fingerprint_of(&host, os, &mac),
+        address: legacy_address_word(&mac),
+    }
+}
+
 /// The pre-2.0 fingerprint of these three inputs. Its output must not change.
 fn legacy_fingerprint_of(host: &str, os: &str, mac: &str) -> String {
     let material = format!("{host}|{os}|{mac}");
@@ -4102,20 +4145,11 @@ fn legacy_fingerprint_of(host: &str, os: &str, mac: &str) -> String {
 /// Pre-2.0 fingerprint, kept only as the fallback when no OS machine id is readable.
 /// Its output must not change.
 fn legacy_fingerprint() -> LegacyFingerprint {
-    let host = hostname::get()
-        .ok()
-        .and_then(|name| name.into_string().ok())
-        .unwrap_or_else(|| "unknown-host".to_string());
-    let os = std::env::consts::OS.to_string();
-    let mac = mac_address::get_mac_address()
-        .ok()
-        .and_then(|value| value)
-        .map(|value| value.to_string())
-        .unwrap_or_else(|| LEGACY_UNKNOWN_MAC.to_string());
-    LegacyFingerprint {
-        fingerprint: legacy_fingerprint_of(&host, &os, &mac),
-        address: legacy_address_word(&mac),
-    }
+    legacy_fingerprint_from(
+        hostname::get(),
+        std::env::consts::OS,
+        mac_address::get_mac_address(),
+    )
 }
 
 /// `none` for the "no address" input and for an address of zeros only.

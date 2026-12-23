@@ -2,10 +2,15 @@
 
 ## Unreleased
 
+### Changed: check this when upgrading
+
+- **A computer that was on its fallback HWID only because of a failed first read changes HWID once.** A computer on which 3.2.0 could not read the machine id when the client was created, but on which the read at the first use works, was on its fallback HWID with 3.2.0 and has its machine-id HWID from 3.3.0. On a license with a free seat the computer takes one more seat. On a license with no free seat it is refused with `hwid_mismatch` until the license's HWIDs are reset: by you in the dashboard or through the Developer API, or by the customer in the self-service portal. After that it stays on the machine id. This should be rare: it needs a machine id read that failed at every start of the app and works a moment later.
+
 ### Fixes
 
 - **A slow start no longer gives a computer a second HWID.** When the OS machine id could not be read in `AuthForgeClient::new` (on macOS `ioreg` did not answer in time, for example at logon; on Windows or Linux the registry value or the file could not be read at that moment), the SDK fell back to the legacy fingerprint at once, and the license server saw a second device: a license with one seat answered `hwid_mismatch`, and one with free seats lost a seat. The client now decides nothing in `new` in that case. The first call that needs the HWID (`login()`, `validate_license()`, `hwid()`, `hwid_source()`, `create_activation_request()`, a license file check, `activate_offline()`, `self_ban()`) reads the machine id once more (on macOS one run of `ioreg` with a limit of 5 s) and uses it when that read works. Only when it fails too does the SDK fall back, and the warning on stderr is written then, not in `new`. A client whose first read works behaves as before, and a HWID never changes during the life of a client, also when several threads use it at once.
-- The legacy fingerprint itself is unchanged: a machine that was on it stays on the same HWID.
+- The legacy fingerprint itself is computed as before: a machine on which the machine id cannot be read at the first use either keeps its HWID. Tests now hold how its three inputs are read (the host name, the name of the operating system, the network address), not only how they are joined.
+- The first call that needs the HWID can block for up to 5 s on macOS when the machine id could not be read in `AuthForgeClient::new`: one more run of `ioreg`. On Windows the id is a registry value and on Linux a file, read in the process, and there is no wait. When that read fails too, the fingerprint adds no wait: it runs no command. A client whose first read worked never waits.
 
 ### Added
 
