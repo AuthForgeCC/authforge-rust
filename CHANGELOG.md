@@ -4,7 +4,7 @@
 
 ### Changed: check this when upgrading
 
-- **A computer that was on its fallback HWID only because of a failed first read changes HWID once.** A computer on which 3.2.0 could not read the machine id when the client was created, but on which the read at the first use works, was on its fallback HWID with 3.2.0 and has its machine-id HWID from 3.3.0. On a license with a free seat the computer takes one more seat. On a license with no free seat it is refused with `hwid_mismatch` until the license's HWIDs are reset: by you in the dashboard or through the Developer API, or by the customer in the self-service portal. After that it stays on the machine id. This should be rare: it needs a machine id read that failed at every start of the app and works a moment later.
+- **A computer that was on its fallback HWID only because of a failed first read changes HWID once.** A computer on which 3.2.0 could not read the machine id when the client was created, but on which the read at the first use works, was on its fallback HWID with 3.2.0 and has its machine-id HWID from 3.3.0. On a license with a free seat the computer takes one more seat. On a license with no free seat it is refused with `hwid_mismatch` until the license's HWIDs are reset: by you in the dashboard or through the Developer API, or by the customer in the self-service portal, where your reset policy allows it. After that it stays on the machine id. This should be rare: it needs a machine id read that failed at every start of the app and works a moment later.
 
 ### Fixes
 
