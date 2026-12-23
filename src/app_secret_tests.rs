@@ -22,7 +22,8 @@ const CODE: &str = "app_secret_required";
 /// here so a change to the SDK's constant fails a test.
 const MESSAGE: &str = "app_secret_required: this app requires its app secret and the request sent none. Give the client the app secret, or stop requiring it in the AuthForge dashboard: the app's Settings, General, App secret requirement";
 
-const VALIDATE_KEYS: [&str; 4] = ["appId", "hwid", "licenseKey", "nonce"];
+/// `hwidSource` is the whole HWID report of a client with an override.
+const VALIDATE_KEYS: [&str; 5] = ["appId", "hwid", "hwidSource", "licenseKey", "nonce"];
 /// What a renewal sends beside the keys of a login: the session it renews.
 const RENEWAL_ONLY_KEYS: [&str; 1] = ["sessionToken"];
 const SELF_BAN_KEYS: [&str; 7] = [
@@ -433,6 +434,10 @@ fn the_serialised_bodies_differ_only_in_the_app_secret_member() {
             session_token: None,
             ttl_seconds: None,
             app_version: None,
+            hwid_source: None,
+            hwid_read: None,
+            hwid_fallback_reason: None,
+            hwid_fallback_address: None,
         })
         .expect("serialise")
     };
@@ -456,6 +461,10 @@ fn the_serialised_bodies_differ_only_in_the_app_secret_member() {
             session_token: Some("t"),
             ttl_seconds: None,
             app_version: None,
+            hwid_source: None,
+            hwid_read: None,
+            hwid_fallback_reason: None,
+            hwid_fallback_address: None,
         })
         .expect("serialise")
     };
@@ -476,6 +485,10 @@ fn the_serialised_bodies_differ_only_in_the_app_secret_member() {
             hwid: "h",
             nonce: "n",
             app_version: None,
+            hwid_source: None,
+            hwid_read: None,
+            hwid_fallback_reason: None,
+            hwid_fallback_address: None,
         })
         .expect("serialise")
     };

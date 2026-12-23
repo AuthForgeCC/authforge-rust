@@ -8,7 +8,7 @@
 
 use super::mock_http::{read_request, write_response};
 use super::offline::civil_iso;
-use super::{AuthForgeClient, AuthForgeConfig, ClientInner};
+use super::{AuthForgeClient, AuthForgeConfig, ClientInner, HwidProbe};
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
 use ed25519_dalek::{Signer, SigningKey};
@@ -560,7 +560,17 @@ pub(crate) fn test_client(
     clocks: &FakeClocks,
     warn: fn(&str),
 ) -> AuthForgeClient {
-    let mut client = AuthForgeClient::with_warn(config, warn);
+    test_client_on(config, clocks, warn, HwidProbe::system())
+}
+
+/// [`test_client`] on the machine `hwid_probe` describes.
+pub(crate) fn test_client_on(
+    config: AuthForgeConfig,
+    clocks: &FakeClocks,
+    warn: fn(&str),
+    hwid_probe: HwidProbe,
+) -> AuthForgeClient {
+    let mut client = AuthForgeClient::with_probe(config, warn, hwid_probe);
     let inner = Arc::get_mut(&mut client.inner).expect("unique client");
     inner.sleep = Some(|_| {});
     inner.start_background_checks = false;

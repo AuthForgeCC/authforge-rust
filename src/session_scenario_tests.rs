@@ -187,6 +187,7 @@ fn run_scenario(vectors: &Value, seed: &[u8; 32], scenario: &Value) -> Checked {
     );
 
     let mut first_hwid: Option<String> = None;
+    let mut first_hwid_source: Option<String> = None;
     let mut nonces: HashSet<String> = HashSet::new();
     let mut checked = Checked {
         update_window: 0,
@@ -249,6 +250,12 @@ fn run_scenario(vectors: &Value, seed: &[u8; 32], scenario: &Value) -> Checked {
                     Some("$appSecret") => assert_eq!(got, app_secret, "{label}: {key}"),
                     Some("$licenseKey") => assert_eq!(got, license_key, "{label}: {key}"),
                     Some("$hwid") => assert_eq!(got, first_hwid.as_str(), "{label}: {key}"),
+                    Some("$hwidSource") => {
+                        let source = got.as_str().expect("a string hwidSource");
+                        assert!(HWID_SOURCES.contains(&source), "{label}: {key} {source}");
+                        let first = first_hwid_source.get_or_insert_with(|| source.to_string());
+                        assert_eq!(source, first.as_str(), "{label}: {key}");
+                    }
                     Some("$token") => assert_eq!(
                         got.as_str(),
                         request.last_token.as_deref(),

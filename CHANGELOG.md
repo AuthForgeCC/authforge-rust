@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### Fixes
+
+- **A slow start no longer gives a computer a second HWID.** When the OS machine id could not be read in `AuthForgeClient::new` (on macOS `ioreg` did not answer in time, for example at logon; on Windows or Linux the registry value or the file could not be read at that moment), the SDK fell back to the legacy fingerprint at once, and the license server saw a second device: a license with one seat answered `hwid_mismatch`, and one with free seats lost a seat. The client now decides nothing in `new` in that case. The first call that needs the HWID (`login()`, `validate_license()`, `hwid()`, `hwid_source()`, `create_activation_request()`, a license file check, `activate_offline()`, `self_ban()`) reads the machine id once more (on macOS one run of `ioreg` with a limit of 5 s) and uses it when that read works. Only when it fails too does the SDK fall back, and the warning on stderr is written then, not in `new`. A client whose first read works behaves as before, and a HWID never changes during the life of a client, also when several threads use it at once.
+- The legacy fingerprint itself is unchanged: a machine that was on it stays on the same HWID.
+
+### Added
+
+- **The SDK reports where the HWID came from.** `login()`, `validate_license()`, a renewal and `activate_offline()` send `hwidSource` (`machine-id`, `legacy`, `override`) and, with it, `hwidRead` (`first`, `retry`, `late`: which read gave the machine id) or `hwidFallbackReason` and `hwidFallbackAddress` (why the SDK fell back, as one word of a fixed list, and whether the fingerprint has a network address). The values are fixed words: no text, path or address. AuthForge records them in the app's auth log, the dashboard marks a device that is on a fallback ID, and nothing is decided from them. A check-in and `self_ban()` do not send them. Nothing changes in the SDK's API, and an older AuthForge backend ignores the fields.
+- The shared vectors cover it: `hwid_vectors.json` is version 3 with a `report` section, a check-in in `session_scenario_vectors.json` must not carry the report, and the request of `self_serve_activation_vectors.json` carries `hwidSource`.
+
 ## 3.2.0
 
 ### Added

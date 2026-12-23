@@ -552,8 +552,11 @@ struct ClientInner {
     /// The app's own version ([`AuthForgeClient::with_app_version`]).
     app_version: Mutex<Option<String>>,
     messages: Mutex<messages::Messages>,
-    hwid: String,
-    hwid_source: &'static str,
+    /// The HWID with its source. Empty while it is pending: the machine id
+    /// could not be read at construction, and the first use reads it once
+    /// more before any fallback. See [`ClientInner::hwid_state`].
+    hwid: OnceLock<HwidState>,
+    hwid_probe: HwidProbe,
     state: Arc<Mutex<SessionState>>,
     stop_signal: Arc<AtomicBool>,
     /// Wakes the heartbeat thread from a timed wait (logout, drop, restart).
@@ -573,6 +576,27 @@ struct ClientInner {
 }
 
 impl ClientInner {
+    /// The HWID with its source, fixed from here on. A client whose machine
+    /// id could not be read at construction settles it at the first use:
+    /// once, whichever thread gets here first, while the others wait. One
+    /// client never reports two HWIDs.
+    fn hwid_state(&self) -> &HwidState {
+        self.hwid
+            .get_or_init(|| settle_hwid(&self.cfg.app_id, &self.hwid_probe, self.warn))
+    }
+
+    /// The settled HWID. Reading it settles a pending one.
+    fn hwid(&self) -> &str {
+        &self.hwid_state().hwid
+    }
+
+    /// What a validation, a renewal and an offline activation say about the
+    /// HWID they carry. The server records it in the auth log and decides
+    /// nothing from it.
+    fn hwid_report(&self) -> HwidReport {
+        hwid_report(self.hwid_state())
+    }
+
     fn app_version(&self) -> Option<String> {
         self.app_version
             .lock()
@@ -758,11 +782,20 @@ struct ValidateRequest<'a> {
     /// Left out of the body when the app did not give its version.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     app_version: Option<String>,
+    /// Where the HWID came from: [`HwidReport`], member for member.
+    #[serde(borrow, default, skip_serializing_if = "Option::is_none")]
+    hwid_source: Option<&'a str>,
+    #[serde(borrow, default, skip_serializing_if = "Option::is_none")]
+    hwid_read: Option<&'a str>,
+    #[serde(borrow, default, skip_serializing_if = "Option::is_none")]
+    hwid_fallback_reason: Option<&'a str>,
+    #[serde(borrow, default, skip_serializing_if = "Option::is_none")]
+    hwid_fallback_address: Option<&'a str>,
 }
 
 /// Body of `POST /auth/offline/activate`: these fields, without the app
 /// secret when the client has none and without the version when the app did
-/// not give one.
+/// not give one. The last four say where the HWID came from ([`HwidReport`]).
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct OfflineActivateRequest<'a> {
@@ -774,6 +807,14 @@ struct OfflineActivateRequest<'a> {
     nonce: &'a str,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     app_version: Option<String>,
+    #[serde(borrow, default, skip_serializing_if = "Option::is_none")]
+    hwid_source: Option<&'a str>,
+    #[serde(borrow, default, skip_serializing_if = "Option::is_none")]
+    hwid_read: Option<&'a str>,
+    #[serde(borrow, default, skip_serializing_if = "Option::is_none")]
+    hwid_fallback_reason: Option<&'a str>,
+    #[serde(borrow, default, skip_serializing_if = "Option::is_none")]
+    hwid_fallback_address: Option<&'a str>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -826,8 +867,14 @@ impl AuthForgeClient {
     }
 
     /// [`Self::new`] with the stderr warnings sent to `warn` instead (tests
-    /// read the construction warnings through it).
+    /// read the warnings through it).
     fn with_warn(config: AuthForgeConfig, warn: fn(&str)) -> Self {
+        Self::with_probe(config, warn, HwidProbe::system())
+    }
+
+    /// [`Self::with_warn`] on the machine `hwid_probe` describes (tests put
+    /// a pretend machine there).
+    fn with_probe(config: AuthForgeConfig, warn: fn(&str), hwid_probe: HwidProbe) -> Self {
         let on_failure = config.on_failure.map(Arc::<FailureCallback>::from);
         let on_heartbeat_failure = config
             .on_heartbeat_failure
@@ -838,12 +885,12 @@ impl AuthForgeClient {
         #[allow(deprecated)]
         let online_heartbeat =
             config.online_heartbeat || matches!(config.heartbeat_mode, HeartbeatMode::Server);
-        let (hwid, hwid_source, fallback_reason) =
-            resolve_hwid(&config.app_id, config.hwid_override);
-        if let Some(reason) = fallback_reason {
-            warn(&format!(
-                "AuthForge: could not read the OS machine id ({reason}); using the legacy fingerprint as the HWID"
-            ));
+        // An override or a machine id that was read settles the HWID here.
+        // Otherwise it stays pending, with no warning and no fallback, until
+        // its first use: see ClientInner::hwid_state.
+        let hwid = OnceLock::new();
+        if let Some(state) = resolve_hwid(&config.app_id, config.hwid_override, &hwid_probe) {
+            let _ = hwid.set(state);
         }
         let heartbeat_interval = match config.heartbeat_interval {
             0 => 900,
@@ -886,7 +933,7 @@ impl AuthForgeClient {
             app_version: Mutex::new(None),
             messages: Mutex::new(messages),
             hwid,
-            hwid_source,
+            hwid_probe,
             state: Arc::new(Mutex::new(SessionState {
                 authenticated: false,
                 session_kind: None,
@@ -1051,7 +1098,7 @@ impl AuthForgeClient {
             let request = SelfBanPostSessionRequest {
                 app_id: &self.inner.cfg.app_id,
                 session_token: &session,
-                hwid: &self.inner.hwid,
+                hwid: self.inner.hwid(),
                 revoke_license,
                 blacklist_hwid,
                 blacklist_ip,
@@ -1081,7 +1128,7 @@ impl AuthForgeClient {
             app_id: &self.inner.cfg.app_id,
             app_secret: self.inner.cfg.app_secret_field(),
             license_key: &resolved_license,
-            hwid: &self.inner.hwid,
+            hwid: self.inner.hwid(),
             nonce: &nonce,
             // Pre-session self-ban cannot revoke licenses.
             revoke_license: false,
@@ -1199,18 +1246,24 @@ impl AuthForgeClient {
     ///
     /// Customers on air-gapped machines report this value to the operator so
     /// an offline `.authforge` file can be bound to it.
+    ///
+    /// When the OS machine id could not be read at construction, the first
+    /// call that needs the HWID (this one included) reads it once more,
+    /// which on macOS can take up to 5 s, before the SDK falls back to the
+    /// legacy fingerprint. After that the HWID never changes for this client.
     pub fn hwid(&self) -> &str {
-        &self.inner.hwid
+        self.inner.hwid()
     }
 
     /// Where [`Self::hwid`] comes from: `"machine-id"` (the operating
     /// system's machine id), `"override"` (`hwid_override`) or `"legacy"`:
-    /// no OS machine id could be read, so the HWID is derived from the
-    /// pre-2.0 fingerprint of hostname, OS and MAC address, which changes
-    /// when any of them does. The SDK prints one warning on stderr, with the
-    /// reason, when it falls back.
+    /// no OS machine id could be read at construction and again at the first
+    /// use of the HWID, so the HWID is derived from the pre-2.0 fingerprint
+    /// of hostname, OS and MAC address, which changes when any of them does.
+    /// The SDK prints one warning on stderr, with the reason, when it falls
+    /// back.
     pub fn hwid_source(&self) -> &str {
-        self.inner.hwid_source
+        self.inner.hwid_state().source
     }
 
     /// Build an activation request (`.authforge-request`) for this machine.
@@ -1251,7 +1304,7 @@ impl AuthForgeClient {
         };
         format_activation_request(
             &self.inner.cfg.app_id,
-            &self.inner.hwid,
+            self.inner.hwid(),
             &created_at,
             machine_name.as_deref(),
             os.as_deref(),
@@ -1365,13 +1418,18 @@ impl AuthForgeClient {
         }
 
         let nonce = generate_nonce()?;
+        let report = self.inner.hwid_report();
         let request = OfflineActivateRequest {
             app_id: &self.inner.cfg.app_id,
             app_secret: self.inner.cfg.app_secret_field(),
             license_key,
-            hwid: &self.inner.hwid,
+            hwid: self.inner.hwid(),
             nonce: &nonce,
             app_version: self.inner.app_version(),
+            hwid_source: report.hwid_source,
+            hwid_read: report.hwid_read,
+            hwid_fallback_reason: report.hwid_fallback_reason,
+            hwid_fallback_address: report.hwid_fallback_address,
         };
         // Errors are reported only through the return value: no `on_failure`,
         // not even for network failures.
@@ -1426,7 +1484,7 @@ impl AuthForgeClient {
             &VerifyLicenseFileOptions {
                 app_id: self.inner.cfg.app_id.clone(),
                 public_keys: self.inner.cfg.public_keys.clone(),
-                hwid: Some(self.inner.hwid.clone()),
+                hwid: Some(self.inner.hwid().to_string()),
                 now_epoch_ms,
             },
         )
@@ -1478,15 +1536,20 @@ impl AuthForgeClient {
         invoke_on_network_failure: bool,
     ) -> Result<(LoginResult, SignedPayload, SessionClocks), AuthForgeError> {
         let nonce = generate_nonce()?;
+        let report = self.inner.hwid_report();
         let request = ValidateRequest {
             app_id: &self.inner.cfg.app_id,
             app_secret: self.inner.cfg.app_secret_field(),
             license_key,
-            hwid: &self.inner.hwid,
+            hwid: self.inner.hwid(),
             nonce: &nonce,
             session_token: None,
             ttl_seconds: self.inner.cfg.session_ttl_seconds,
             app_version: self.inner.app_version(),
+            hwid_source: report.hwid_source,
+            hwid_read: report.hwid_read,
+            hwid_fallback_reason: report.hwid_fallback_reason,
+            hwid_fallback_address: report.hwid_fallback_address,
         };
 
         let (response, used_nonce) = self.post_json(
@@ -1556,7 +1619,7 @@ impl AuthForgeClient {
             app_id: &self.inner.cfg.app_id,
             session_token: &session_token,
             nonce: &nonce,
-            hwid: &self.inner.hwid,
+            hwid: self.inner.hwid(),
         };
 
         // Network failures surface once, through the heartbeat failure callback.
@@ -1623,11 +1686,12 @@ impl AuthForgeClient {
         };
 
         let nonce = generate_nonce()?;
+        let report = self.inner.hwid_report();
         let request = ValidateRequest {
             app_id: &self.inner.cfg.app_id,
             app_secret: self.inner.cfg.app_secret_field(),
             license_key: &license_key,
-            hwid: &self.inner.hwid,
+            hwid: self.inner.hwid(),
             nonce: &nonce,
             // The session being renewed, expired or not, exactly as held.
             // After "sign out everywhere" the server renews only for a
@@ -1636,6 +1700,10 @@ impl AuthForgeClient {
             session_token: session_token.as_deref().filter(|token| !token.is_empty()),
             ttl_seconds: self.inner.cfg.session_ttl_seconds,
             app_version: self.inner.app_version(),
+            hwid_source: report.hwid_source,
+            hwid_read: report.hwid_read,
+            hwid_fallback_reason: report.hwid_fallback_reason,
+            hwid_fallback_address: report.hwid_fallback_address,
         };
         let (response, used_nonce) = self.post_json(
             "/auth/renew",
@@ -1896,7 +1964,7 @@ impl AuthForgeClient {
         // A valid signature only proves the server issued this response to
         // someone. Without this check a proxy could answer every machine
         // with the response to one purchased license.
-        if !payload_echoes(&payload, "hwid", &self.inner.hwid)
+        if !payload_echoes(&payload, "hwid", self.inner.hwid())
             || !payload_echoes(&payload, "licenseKey", license_key)
         {
             return Err(AuthForgeError::SignatureMismatch);
@@ -1921,7 +1989,7 @@ impl AuthForgeClient {
             &self.inner.cfg.public_keys,
             &RefusedRequest {
                 license_key,
-                hwid: &self.inner.hwid,
+                hwid: self.inner.hwid(),
                 nonce: Some(nonce),
             },
         )
@@ -2199,6 +2267,9 @@ mod app_secret_tests;
 
 #[cfg(test)]
 mod message_tests;
+
+#[cfg(test)]
+mod hwid_report_tests;
 
 #[cfg(test)]
 mod validate_license_tests {
@@ -2534,6 +2605,11 @@ mod heartbeat_tests {
         };
         configure(&mut config);
         let mut client = AuthForgeClient::new(config);
+        // These tests seed a session without a login. A session implies a
+        // settled HWID, so settle it here, before the warnings are recorded:
+        // on a machine without an OS machine id the fallback warning is
+        // then not counted as a test's own.
+        client.hwid();
         let inner = Arc::get_mut(&mut client.inner).expect("unique client");
         inner.sleep = Some(record_sleep);
         inner.warn = record_warning;
@@ -3770,10 +3846,38 @@ fn parse_reg_query_machine_guid(output: &str) -> Option<String> {
     None
 }
 
+/// One successful read of the OS machine id (normalized).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MachineIdRead {
+    machine_id: String,
+    /// 2 when the second run of a command gave the id, else 1.
+    attempt: u8,
+}
+
+/// A read of the OS machine id that gave none: the `hwidFallbackReason`
+/// word a request reports, and the text for the fallback warning.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MachineIdFailure {
+    code: &'static str,
+    reason: String,
+}
+
+impl MachineIdFailure {
+    fn new(code: &'static str, reason: impl Into<String>) -> Self {
+        Self {
+            code,
+            reason: reason.into(),
+        }
+    }
+}
+
 /// Run a command with stdout captured, stderr/stdin discarded, and a hard
 /// timeout. The error says what went wrong (for the fallback warning).
-#[cfg(target_os = "macos")]
-fn run_machine_id_command(mut command: std::process::Command) -> Result<String, String> {
+#[cfg(any(target_os = "macos", test))]
+fn run_machine_id_command(
+    mut command: std::process::Command,
+    timeout: Duration,
+) -> Result<String, MachineIdFailure> {
     use std::io::Read;
     use std::process::Stdio;
 
@@ -3781,20 +3885,24 @@ fn run_machine_id_command(mut command: std::process::Command) -> Result<String, 
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    let mut child = command
-        .spawn()
-        .map_err(|err| format!("could not run ioreg: {err}"))?;
+    let mut child = command.spawn().map_err(|err| {
+        MachineIdFailure::new("not-started", format!("could not run ioreg: {err}"))
+    })?;
     // Drain stdout on a thread so a large output cannot block the child on a full pipe.
-    let mut stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "could not read the ioreg output".to_string())?;
+    let Some(mut stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(MachineIdFailure::new(
+            "error",
+            "could not read the ioreg output",
+        ));
+    };
     let reader = thread::spawn(move || {
         let mut buf = Vec::new();
         let _ = stdout.read_to_end(&mut buf);
         buf
     });
-    let deadline = Instant::now() + MACHINE_ID_COMMAND_TIMEOUT;
+    let deadline = Instant::now() + timeout;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Ok(status),
@@ -3803,10 +3911,12 @@ fn run_machine_id_command(mut command: std::process::Command) -> Result<String, 
                 let _ = child.kill();
                 let _ = child.wait();
                 break Err(match outcome {
-                    Err(err) => format!("could not wait for ioreg: {err}"),
-                    _ => format!(
-                        "ioreg did not finish within {} s",
-                        MACHINE_ID_COMMAND_TIMEOUT.as_secs()
+                    Err(err) => {
+                        MachineIdFailure::new("failed", format!("could not wait for ioreg: {err}"))
+                    }
+                    _ => MachineIdFailure::new(
+                        "timeout",
+                        format!("ioreg did not finish within {} s", timeout.as_secs()),
                     ),
                 });
             }
@@ -3814,28 +3924,43 @@ fn run_machine_id_command(mut command: std::process::Command) -> Result<String, 
     };
     let output = reader
         .join()
-        .map_err(|_| "could not read the ioreg output".to_string())?;
+        .map_err(|_| MachineIdFailure::new("error", "could not read the ioreg output"))?;
     let status = status?;
     if !status.success() {
-        return Err(format!("ioreg failed ({status})"));
+        return Err(MachineIdFailure::new(
+            "failed",
+            format!("ioreg failed ({status})"),
+        ));
     }
-    String::from_utf8(output).map_err(|_| "the ioreg output is not UTF-8".to_string())
+    String::from_utf8(output)
+        .map_err(|_| MachineIdFailure::new("no-id", "the ioreg output is not UTF-8"))
 }
 
-/// `IOPlatformUUID`, asking `ioreg` twice before giving up: a busy machine
-/// at login can be slow to answer the first time.
-#[cfg(target_os = "macos")]
-fn read_os_machine_id() -> Result<String, String> {
-    let mut failure = String::new();
-    for _ in 0..2 {
-        let mut command = std::process::Command::new("/usr/sbin/ioreg");
-        command.args(["-rd1", "-c", "IOPlatformExpertDevice"]);
-        match run_machine_id_command(command) {
+/// `IOPlatformUUID` from the output of `run` (one run of `ioreg`). At
+/// construction `ioreg` is asked twice before giving up: a busy machine at
+/// login can be slow to answer the first time. The late read, at the first
+/// use of the HWID, asks once. A run that ended cleanly without a valid id
+/// in its output is not repeated.
+#[cfg(any(target_os = "macos", test))]
+fn read_ioreg_machine_id(
+    late: bool,
+    run: impl Fn() -> Result<String, MachineIdFailure>,
+) -> Result<MachineIdRead, MachineIdFailure> {
+    let attempts = if late { 1 } else { 2 };
+    let mut failure = MachineIdFailure::new("error", "ioreg was not run");
+    for attempt in 1..=attempts {
+        match run() {
             Ok(output) => {
-                let uuid = parse_ioreg_platform_uuid(&output)
-                    .ok_or_else(|| "no IOPlatformUUID in the ioreg output".to_string())?;
-                return normalize_machine_id(&uuid)
-                    .ok_or_else(|| "IOPlatformUUID is not a valid machine id".to_string());
+                let uuid = parse_ioreg_platform_uuid(&output).ok_or_else(|| {
+                    MachineIdFailure::new("no-id", "no IOPlatformUUID in the ioreg output")
+                })?;
+                let machine_id = normalize_machine_id(&uuid).ok_or_else(|| {
+                    MachineIdFailure::new("no-id", "IOPlatformUUID is not a valid machine id")
+                })?;
+                return Ok(MachineIdRead {
+                    machine_id,
+                    attempt,
+                });
             }
             Err(reason) => failure = reason,
         }
@@ -3843,27 +3968,56 @@ fn read_os_machine_id() -> Result<String, String> {
     Err(failure)
 }
 
+#[cfg(target_os = "macos")]
+fn read_os_machine_id(late: bool) -> Result<MachineIdRead, MachineIdFailure> {
+    read_ioreg_machine_id(late, || {
+        let mut command = std::process::Command::new("/usr/sbin/ioreg");
+        command.args(["-rd1", "-c", "IOPlatformExpertDevice"]);
+        run_machine_id_command(command, MACHINE_ID_COMMAND_TIMEOUT)
+    })
+}
+
+/// The first valid machine id in `paths`, each read with `read`. Without
+/// one, the reason is `bad-file` when a file was read and held no valid id,
+/// and `no-file` when none could be read.
+#[cfg(any(target_os = "linux", test))]
+fn read_machine_id_files(
+    paths: &[&str],
+    read: impl Fn(&str) -> io::Result<String>,
+) -> Result<MachineIdRead, MachineIdFailure> {
+    let mut code = "no-file";
+    for path in paths {
+        if let Ok(raw) = read(path) {
+            if let Some(machine_id) = normalize_machine_id(&raw) {
+                return Ok(MachineIdRead {
+                    machine_id,
+                    attempt: 1,
+                });
+            }
+            code = "bad-file";
+        }
+    }
+    Err(MachineIdFailure::new(
+        code,
+        format!("no valid machine id in {}", paths.join(" or ")),
+    ))
+}
+
+/// The files are read at construction and, when they gave no id, once more
+/// at the first use of the HWID.
 #[cfg(target_os = "linux")]
-fn read_os_machine_id() -> Result<String, String> {
-    LINUX_MACHINE_ID_PATHS
-        .iter()
-        .find_map(|path| {
-            std::fs::read_to_string(path)
-                .ok()
-                .and_then(|raw| normalize_machine_id(&raw))
-        })
-        .ok_or_else(|| {
-            format!(
-                "no valid machine id in {}",
-                LINUX_MACHINE_ID_PATHS.join(" or ")
-            )
-        })
+fn read_os_machine_id(_late: bool) -> Result<MachineIdRead, MachineIdFailure> {
+    read_machine_id_files(&LINUX_MACHINE_ID_PATHS, |path| {
+        std::fs::read_to_string(path)
+    })
 }
 
 /// `HKLM\SOFTWARE\Microsoft\Cryptography\MachineGuid` in the 64-bit view of
-/// the registry, read in-process (no `reg.exe`, no console window).
+/// the registry, read in-process (no `reg.exe`, no console window). Read at
+/// construction and, when that gave no id, once more at the first use of
+/// the HWID.
 #[cfg(target_os = "windows")]
-fn read_os_machine_id() -> Result<String, String> {
+fn read_os_machine_id(_late: bool) -> Result<MachineIdRead, MachineIdFailure> {
     use std::ffi::c_void;
 
     #[link(name = "advapi32")]
@@ -3903,24 +4057,51 @@ fn read_os_machine_id() -> Result<String, String> {
         )
     };
     if status != 0 {
-        return Err(format!(
-            "reading MachineGuid from the registry failed with error {status}"
+        return Err(MachineIdFailure::new(
+            "registry",
+            format!("reading MachineGuid from the registry failed with error {status}"),
         ));
     }
     let length = (data_size as usize / 2).min(data.len());
     let text = String::from_utf16_lossy(&data[..length]);
     normalize_machine_id(text.trim_end_matches('\0'))
-        .ok_or_else(|| "MachineGuid is not a valid machine id".to_string())
+        .map(|machine_id| MachineIdRead {
+            machine_id,
+            attempt: 1,
+        })
+        .ok_or_else(|| MachineIdFailure::new("no-id", "MachineGuid is not a valid machine id"))
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-fn read_os_machine_id() -> Result<String, String> {
-    Err(format!("no machine id source on {}", std::env::consts::OS))
+fn read_os_machine_id(_late: bool) -> Result<MachineIdRead, MachineIdFailure> {
+    Err(MachineIdFailure::new(
+        "no-source",
+        format!("no machine id source on {}", std::env::consts::OS),
+    ))
+}
+
+/// The pre-2.0 fingerprint with whether it has a network address.
+struct LegacyFingerprint {
+    fingerprint: String,
+    /// `found` or `none`: a word of [`HWID_FALLBACK_ADDRESSES`].
+    address: &'static str,
+}
+
+/// The network address input of the pre-2.0 fingerprint when the machine
+/// shows none.
+const LEGACY_UNKNOWN_MAC: &str = "unknown-mac";
+
+/// The pre-2.0 fingerprint of these three inputs. Its output must not change.
+fn legacy_fingerprint_of(host: &str, os: &str, mac: &str) -> String {
+    let material = format!("{host}|{os}|{mac}");
+    let mut hasher = Sha256::new();
+    hasher.update(material.as_bytes());
+    hex_lower(&hasher.finalize())
 }
 
 /// Pre-2.0 fingerprint, kept only as the fallback when no OS machine id is readable.
 /// Its output must not change.
-fn legacy_fingerprint() -> String {
+fn legacy_fingerprint() -> LegacyFingerprint {
     let host = hostname::get()
         .ok()
         .and_then(|name| name.into_string().ok())
@@ -3930,12 +4111,20 @@ fn legacy_fingerprint() -> String {
         .ok()
         .and_then(|value| value)
         .map(|value| value.to_string())
-        .unwrap_or_else(|| "unknown-mac".to_string());
+        .unwrap_or_else(|| LEGACY_UNKNOWN_MAC.to_string());
+    LegacyFingerprint {
+        fingerprint: legacy_fingerprint_of(&host, &os, &mac),
+        address: legacy_address_word(&mac),
+    }
+}
 
-    let material = format!("{host}|{os}|{mac}");
-    let mut hasher = Sha256::new();
-    hasher.update(material.as_bytes());
-    hex_lower(&hasher.finalize())
+/// `none` for the "no address" input and for an address of zeros only.
+fn legacy_address_word(mac: &str) -> &'static str {
+    if mac == LEGACY_UNKNOWN_MAC || !mac.bytes().any(|b| b.is_ascii_hexdigit() && b != b'0') {
+        "none"
+    } else {
+        "found"
+    }
 }
 
 /// [`AuthForgeClient::hwid_source`] values.
@@ -3943,35 +4132,168 @@ const HWID_SOURCE_MACHINE_ID: &str = "machine-id";
 const HWID_SOURCE_LEGACY: &str = "legacy";
 const HWID_SOURCE_OVERRIDE: &str = "override";
 
-/// The HWID for `app_id` on this machine, its source, and why the OS
-/// machine id could not be used when the source is the legacy fingerprint.
-fn generate_hwid(app_id: &str) -> (String, &'static str, Option<String>) {
-    match read_os_machine_id() {
-        Ok(machine_id) => (
-            hwid_from_machine_id(app_id, &machine_id),
-            HWID_SOURCE_MACHINE_ID,
-            None,
-        ),
-        Err(reason) => (
-            hwid_from_machine_id(app_id, &format!("legacy:{}", legacy_fingerprint())),
-            HWID_SOURCE_LEGACY,
-            Some(reason),
-        ),
+// What a request says about the HWID it carries (hwid_vectors.json,
+// "report"). Fixed words only: the server records them and decides nothing
+// from them.
+const HWID_SOURCES: [&str; 3] = [
+    HWID_SOURCE_MACHINE_ID,
+    HWID_SOURCE_LEGACY,
+    HWID_SOURCE_OVERRIDE,
+];
+const HWID_READS: [&str; 3] = ["first", "retry", "late"];
+const HWID_FALLBACK_REASONS: [&str; 9] = [
+    "no-source",
+    "no-file",
+    "bad-file",
+    "not-started",
+    "timeout",
+    "failed",
+    "no-id",
+    "registry",
+    "error",
+];
+const HWID_FALLBACK_ADDRESSES: [&str; 2] = ["found", "none"];
+
+/// `value` as the list's own word, or `None` when it is not in the list.
+fn report_word(list: &'static [&'static str], value: &str) -> Option<&'static str> {
+    list.iter().copied().find(|word| *word == value)
+}
+
+/// The HWID of a client with where it came from. Fixed for the life of the
+/// client once it exists.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HwidState {
+    hwid: String,
+    source: &'static str,
+    /// With `machine-id`: which read gave the id (a word of [`HWID_READS`]).
+    read: Option<&'static str>,
+    /// With `legacy`: why the late read gave no id.
+    reason: Option<&'static str>,
+    /// With `legacy`: whether the fingerprint has a network address.
+    address: Option<&'static str>,
+}
+
+/// The request fields that say where an HWID came from: `hwidSource`, and
+/// with it `hwidRead` (which read gave the machine id) or
+/// `hwidFallbackReason` and `hwidFallbackAddress` (why the SDK fell back to
+/// the legacy fingerprint, and whether that has a network address).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct HwidReport {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hwid_source: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hwid_read: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hwid_fallback_reason: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hwid_fallback_address: Option<&'static str>,
+}
+
+/// The report for a settled HWID. Every value is a word of the fixed lists
+/// above: a reason outside them is sent as `error`, any other word outside
+/// them is left out, so no text of this machine can reach a request.
+fn hwid_report(state: &HwidState) -> HwidReport {
+    let mut report = HwidReport {
+        hwid_source: report_word(&HWID_SOURCES, state.source),
+        ..HwidReport::default()
+    };
+    match report.hwid_source {
+        Some(HWID_SOURCE_MACHINE_ID) => {
+            report.hwid_read = state.read.and_then(|read| report_word(&HWID_READS, read));
+        }
+        Some(HWID_SOURCE_LEGACY) => {
+            report.hwid_fallback_reason = Some(
+                state
+                    .reason
+                    .and_then(|reason| report_word(&HWID_FALLBACK_REASONS, reason))
+                    .unwrap_or("error"),
+            );
+            report.hwid_fallback_address = state
+                .address
+                .and_then(|address| report_word(&HWID_FALLBACK_ADDRESSES, address));
+        }
+        _ => {}
+    }
+    report
+}
+
+/// What a client asks of the machine for its HWID: the OS machine id (the
+/// argument says whether this is the late read) and the legacy fingerprint.
+/// Tests put a pretend machine here.
+struct HwidProbe {
+    read: Box<dyn Fn(bool) -> Result<MachineIdRead, MachineIdFailure> + Send + Sync>,
+    legacy: Box<dyn Fn() -> LegacyFingerprint + Send + Sync>,
+}
+
+impl HwidProbe {
+    /// This machine.
+    fn system() -> Self {
+        Self {
+            read: Box::new(read_os_machine_id),
+            legacy: Box::new(legacy_fingerprint),
+        }
     }
 }
 
-/// `hwid_override` (trimmed) when set, else [`generate_hwid`].
+/// At construction: the settled HWID for an override (trimmed) or for a
+/// machine id that was read, or `None` (pending) when the machine id could
+/// not be read. Nothing is decided then: see [`settle_hwid`].
 fn resolve_hwid(
     app_id: &str,
     hwid_override: Option<String>,
-) -> (String, &'static str, Option<String>) {
+    probe: &HwidProbe,
+) -> Option<HwidState> {
     if let Some(value) = hwid_override {
         let trimmed = value.trim();
         if !trimmed.is_empty() {
-            return (trimmed.to_string(), HWID_SOURCE_OVERRIDE, None);
+            return Some(HwidState {
+                hwid: trimmed.to_string(),
+                source: HWID_SOURCE_OVERRIDE,
+                read: None,
+                reason: None,
+                address: None,
+            });
         }
     }
-    generate_hwid(app_id)
+    let read = (probe.read)(false).ok()?;
+    Some(HwidState {
+        hwid: hwid_from_machine_id(app_id, &read.machine_id),
+        source: HWID_SOURCE_MACHINE_ID,
+        read: Some(if read.attempt >= 2 { "retry" } else { "first" }),
+        reason: None,
+        address: None,
+    })
+}
+
+/// The HWID of a client whose machine id could not be read at construction,
+/// decided at the first use of the HWID: the machine id is read once more (a
+/// slow start at logon may be over by then), and only when that fails too is
+/// the HWID the legacy fingerprint, with one warning that names the reason.
+fn settle_hwid(app_id: &str, probe: &HwidProbe, warn: fn(&str)) -> HwidState {
+    match (probe.read)(true) {
+        Ok(read) => HwidState {
+            hwid: hwid_from_machine_id(app_id, &read.machine_id),
+            source: HWID_SOURCE_MACHINE_ID,
+            read: Some("late"),
+            reason: None,
+            address: None,
+        },
+        Err(failure) => {
+            let legacy = (probe.legacy)();
+            warn(&format!(
+                "AuthForge: could not read the OS machine id ({}); using the legacy fingerprint as the HWID",
+                failure.reason
+            ));
+            HwidState {
+                hwid: hwid_from_machine_id(app_id, &format!("legacy:{}", legacy.fingerprint)),
+                source: HWID_SOURCE_LEGACY,
+                reason: Some(failure.code),
+                address: Some(legacy.address),
+                read: None,
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3995,7 +4317,7 @@ mod hwid_tests {
     #[test]
     fn vectors_header() {
         let v = vectors();
-        assert_eq!(v["version"].as_u64(), Some(2));
+        assert_eq!(v["version"].as_u64(), Some(3));
         assert_eq!(v["prefix"].as_str(), Some(HWID_V2_PREFIX));
     }
 
@@ -4058,13 +4380,13 @@ mod hwid_tests {
 
     #[test]
     fn override_is_used_verbatim_after_trim() {
+        let probe = HwidProbe::system();
+        let state = resolve_hwid("app", Some("  my-hwid \n".into()), &probe).expect("settled");
+        assert_eq!((state.hwid.as_str(), state.source), ("my-hwid", "override"));
+        // A blank override is no override.
         assert_eq!(
-            resolve_hwid("app", Some("  my-hwid \n".into())),
-            ("my-hwid".to_string(), "override", None)
-        );
-        assert_eq!(
-            resolve_hwid("app", Some("   ".into())),
-            generate_hwid("app")
+            resolve_hwid("app", Some("   ".into()), &probe),
+            resolve_hwid("app", None, &probe)
         );
         let client = AuthForgeClient::new(AuthForgeConfig {
             hwid_override: Some("tg:42".into()),
@@ -4076,9 +4398,17 @@ mod hwid_tests {
 
     #[test]
     fn hwid_is_app_scoped_and_stable() {
-        let (a, _, _) = generate_hwid("app-a");
-        assert_eq!(a, generate_hwid("app-a").0);
-        assert_ne!(a, generate_hwid("app-b").0);
+        let hwid = |app_id: &str| {
+            AuthForgeClient::new(AuthForgeConfig {
+                app_id: app_id.into(),
+                ..Default::default()
+            })
+            .hwid()
+            .to_string()
+        };
+        let a = hwid("app-a");
+        assert_eq!(a, hwid("app-a"));
+        assert_ne!(a, hwid("app-b"));
         assert_eq!(a.len(), 64);
     }
 
@@ -4096,7 +4426,9 @@ mod hwid_tests {
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     #[test]
     fn the_os_machine_id_is_used_where_it_exists() {
-        let machine_id = read_os_machine_id().expect("the OS machine id");
+        let machine_id = read_os_machine_id(false)
+            .expect("the OS machine id")
+            .machine_id;
         let client = AuthForgeClient::with_warn(
             AuthForgeConfig {
                 app_id: "live-test-app".into(),
@@ -4133,7 +4465,13 @@ mod hwid_tests {
         let raw = parse_reg_query_machine_guid(&String::from_utf8_lossy(&output.stdout))
             .expect("MachineGuid");
         let expected = normalize_machine_id(&raw).expect("valid MachineGuid");
-        assert_eq!(read_os_machine_id().as_deref(), Ok(expected.as_str()));
+        for late in [false, true] {
+            let read = read_os_machine_id(late).expect("the OS machine id");
+            assert_eq!(
+                (read.machine_id.as_str(), read.attempt),
+                (expected.as_str(), 1)
+            );
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -4144,7 +4482,13 @@ mod hwid_tests {
             .find_map(|path| std::fs::read_to_string(path).ok())
             .and_then(|raw| normalize_machine_id(&raw))
             .expect("a machine id file");
-        assert_eq!(read_os_machine_id().as_deref(), Ok(expected.as_str()));
+        for late in [false, true] {
+            let read = read_os_machine_id(late).expect("the OS machine id");
+            assert_eq!(
+                (read.machine_id.as_str(), read.attempt),
+                (expected.as_str(), 1)
+            );
+        }
     }
 
     #[cfg(target_os = "macos")]

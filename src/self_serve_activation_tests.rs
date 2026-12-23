@@ -350,7 +350,10 @@ fn without_an_app_secret_the_request_is_sent_without_the_field() {
         .filter(|field| *field != "appSecret")
         .collect();
     expected.sort_unstable();
-    assert_eq!(expected, ["appId", "hwid", "licenseKey", "nonce"]);
+    assert_eq!(
+        expected,
+        ["appId", "hwid", "hwidSource", "licenseKey", "nonce"]
+    );
 
     for secret in ["", "   "] {
         let dir = TempDir::new("no-secret");

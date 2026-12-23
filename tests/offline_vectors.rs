@@ -245,7 +245,9 @@ fn online_login_without_an_app_secret_is_sent_without_the_field() {
     assert!(!body.contains_key("appSecret"), "{body:?}");
     let mut keys: Vec<&str> = body.keys().map(String::as_str).collect();
     keys.sort_unstable();
-    assert_eq!(keys, ["appId", "hwid", "licenseKey", "nonce"]);
+    // `hwidSource` is the whole HWID report of a client with an override.
+    assert_eq!(keys, ["appId", "hwid", "hwidSource", "licenseKey", "nonce"]);
+    assert_eq!(body["hwidSource"], "override");
     assert_eq!(body["appId"], good.app_id.as_str());
     assert_eq!(body["licenseKey"], "XXXX-XXXX-XXXX-XXXX");
     assert_eq!(body["hwid"], good.hwid.as_str());

@@ -489,6 +489,8 @@ fn the_default_mode_renews_a_session_that_has_run_out() {
             "appId",
             "appSecret",
             "hwid",
+            // The whole HWID report of a client with an override.
+            "hwidSource",
             "licenseKey",
             "nonce",
             "sessionToken",
